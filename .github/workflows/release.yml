@@ -1,0 +1,177 @@
+name: Build Retro Browse (Linux, Windows, macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake pkg-config libfltk1.3-dev libcurl4-openssl-dev qt6-base-dev qt6-webengine-dev
+
+      - name: Build Modern, Legacy and Installer
+        run: |
+          mkdir -p out/RetroBrowse-Linux-x86_64/editions/modern out/RetroBrowse-Linux-x86_64/editions/legacy
+          cmake -B build-modern -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-modern -j
+          cp build-modern/retro-browse-modern out/RetroBrowse-Linux-x86_64/editions/modern/
+
+          g++ -std=c++11 -Os -Wall -Wextra legacy_main.cpp \
+            -o out/RetroBrowse-Linux-x86_64/editions/legacy/retro-browse-legacy \
+            $(fltk-config --use-images --cxxflags --ldflags) $(pkg-config --cflags --libs libcurl)
+          strip out/RetroBrowse-Linux-x86_64/editions/legacy/retro-browse-legacy
+
+          g++ -std=c++11 -O2 -Wall -Wextra installer.cpp \
+            -o out/RetroBrowse-Linux-x86_64/RetroBrowse-Installer \
+            $(fltk-config --cxxflags --ldflags)
+
+          cp /etc/ssl/certs/ca-certificates.crt out/RetroBrowse-Linux-x86_64/cacert.pem
+          tar -C out -czf RetroBrowse-Linux-x86_64.tar.gz RetroBrowse-Linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RetroBrowse-Linux-x86_64
+          path: RetroBrowse-Linux-x86_64.tar.gz
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt6 WebEngine (MSVC)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtwebengine qtpositioning qtwebchannel'
+
+      - name: Build Retro Browse Modern (MSVC + Qt6)
+        shell: pwsh
+        run: |
+          cmake -B build-modern -A x64
+          cmake --build build-modern --config Release
+          New-Item -ItemType Directory -Force -Path out\RetroBrowse-Windows-x64\editions\modern | Out-Null
+          Copy-Item build-modern\Release\retro-browse-modern.exe out\RetroBrowse-Windows-x64\editions\modern\
+          windeployqt.exe --release --compiler-runtime out\RetroBrowse-Windows-x64\editions\modern\retro-browse-modern.exe
+
+      - name: Setup MSYS2 UCRT64 (FLTK + libcurl)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-fltk
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - name: Build Legacy & Installer (MSYS2)
+        shell: msys2 {0}
+        run: |
+          set -eu
+          OUT="out/RetroBrowse-Windows-x64"
+          mkdir -p "$OUT/editions/legacy"
+
+          g++ -std=c++11 -O2 -mwindows -Wall -Wextra installer_win.cpp \
+            -o "$OUT/RetroBrowse-Installer.exe" \
+            $(fltk-config --cxxflags --ldflags) -lshell32
+
+          g++ -std=c++11 -Os -mwindows -Wall -Wextra legacy_main.cpp \
+            -o "$OUT/editions/legacy/retro-browse-legacy.exe" \
+            $(fltk-config --use-images --cxxflags --ldflags) $(pkg-config --cflags --libs libcurl)
+
+          ldd "$OUT/RetroBrowse-Installer.exe" | awk '/\/ucrt64\/bin\// {print $3}' | xargs -r -I{} cp -u "{}" "$OUT/"
+          ldd "$OUT/editions/legacy/retro-browse-legacy.exe" | awk '/\/ucrt64\/bin\// {print $3}' | xargs -r -I{} cp -u "{}" "$OUT/editions/legacy/"
+          cp /ucrt64/etc/ssl/certs/ca-bundle.crt "$OUT/cacert.pem"
+          cp /ucrt64/etc/ssl/certs/ca-bundle.crt "$OUT/editions/legacy/cacert.pem"
+
+      - name: Zip Windows Package
+        shell: pwsh
+        run: Compress-Archive -Path out\RetroBrowse-Windows-x64 -DestinationPath RetroBrowse-Windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RetroBrowse-Windows-x64
+          path: RetroBrowse-Windows-x64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt6 WebEngine (macOS)
+        uses: jurplel/install-qt-action@v4
+        with:
+          host: 'mac'
+          target: 'desktop'
+          arch: 'clang_64'
+          version: '6.8.*'
+          modules: 'qtwebengine qtpositioning qtwebchannel'
+
+      - name: Build Retro Browse Modern (.app)
+        run: |
+          mkdir -p out/macos
+          cmake -B build-modern -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-modern -j
+          cp -R build-modern/RetroBrowseModern.app out/macos/
+          macdeployqt out/macos/RetroBrowseModern.app -always-overwrite
+
+      - name: Build Retro Browse Legacy (.app)
+        run: |
+          brew install fltk dylibbundler
+          APP="out/macos/RetroBrowseLegacy.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          clang++ -std=c++11 -Os -Wall -Wextra legacy_main.cpp \
+            -o "$APP/Contents/MacOS/retro-browse-legacy" \
+            $(fltk-config --use-images --cxxflags --ldflags) -lcurl
+
+          dylibbundler -od -b -x "$APP/Contents/MacOS/retro-browse-legacy" \
+            -d "$APP/Contents/Frameworks" -p "@executable_path/../Frameworks/"
+
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Retro Browse Legacy</string>
+            <key>CFBundleExecutable</key><string>retro-browse-legacy</string>
+            <key>CFBundleIdentifier</key><string>com.retrobrowse.legacy</string>
+            <key>CFBundleVersion</key><string>0.5.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+          </dict></plist>
+          PLIST
+
+      - name: Create macOS DMG
+        run: |
+          ln -s /Applications out/macos/Applications
+          hdiutil create -volname "Retro Browse" -srcfolder out/macos -ov -format UDZO RetroBrowse-macOS.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RetroBrowse-macOS
+          path: RetroBrowse-macOS.dmg
+
+  release:
+    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*

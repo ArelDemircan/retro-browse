@@ -1,0 +1,11 @@
+dist/
+build*/
+out/
+release-files/
+*.log
+*.bak
+*.exe
+*.zip
+*.tar.gz
+*.dmg
+retro-browse
