@@ -63,12 +63,22 @@ jobs:
           REPO_NAME: ${{ github.repository }}
         run: git clone --depth 1 --branch $env:REF_NAME "https://github.com/$env:REPO_NAME.git" .
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
       - name: Install Qt6 WebEngine (MSVC)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.11.3'
+          host: 'windows'
+          target: 'desktop'
           arch: 'win64_msvc2022_64'
           modules: 'qtwebengine qtpositioning qtwebchannel'
+          setup-python: 'false'
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@076e1659807d0b362a3ed684d54c2e9c775eb9c7'
 
       - name: Build Retro Browse Modern & Online Installer (MSVC)
         shell: pwsh
@@ -127,6 +137,11 @@ jobs:
           REPO_NAME: ${{ github.repository }}
         run: git clone --depth 1 --branch "$REF_NAME" "https://github.com/${REPO_NAME}.git" .
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Install Qt6 WebEngine (macOS)
         uses: jurplel/install-qt-action@v4
         with:
@@ -135,6 +150,8 @@ jobs:
           arch: 'clang_64'
           version: '6.11.3'
           modules: 'qtwebengine qtpositioning qtwebchannel'
+          setup-python: 'false'
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@076e1659807d0b362a3ed684d54c2e9c775eb9c7'
 
       - name: Build Retro Browse Modern (.app & .zip)
         run: |
