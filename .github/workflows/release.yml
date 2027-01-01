@@ -125,7 +125,20 @@ jobs:
       - name: Build Retro Browse Modern (.app)
         run: |
           mkdir -p out/macos
+          python3 -c '
+          import os, pathlib, re
+          root = pathlib.Path(os.environ["QT_ROOT_DIR"]) / "lib" / "cmake"
+          for f in root.rglob("*.cmake"):
+              txt = f.read_text(encoding="utf-8", errors="ignore")
+              if "AGL" in txt:
+                  new = re.sub(r"\x22?-framework\x22?[ ;]+\x22?AGL\x22?", "", txt)
+                  new = re.sub(r"-Wl,-framework,AGL", "", new)
+                  if new != txt:
+                      f.write_text(new, encoding="utf-8")
+                      print("Patched:", f)
+          '
           cmake -B build-modern -DCMAKE_BUILD_TYPE=Release
+          find build-modern -name link.txt -exec sed -i '' -e 's/-framework[[:space:]]*AGL//g' -e 's/-Wl,-framework,AGL//g' {} +
           cmake --build build-modern -j
           cp -R build-modern/RetroBrowseModern.app out/macos/
           macdeployqt out/macos/RetroBrowseModern.app -always-overwrite
