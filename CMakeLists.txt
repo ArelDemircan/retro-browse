@@ -6,6 +6,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets WebEngineWidgets)
 
+if(APPLE)
+    foreach(_qt_target IN ITEMS
+        WrapOpenGL::WrapOpenGL
+        Qt6::Gui
+        Qt6::OpenGL
+        Qt6::Widgets
+        Qt6::WebEngineCore
+        Qt6::WebEngineWidgets
+    )
+        if(TARGET ${_qt_target})
+            foreach(_prop IN ITEMS INTERFACE_LINK_LIBRARIES INTERFACE_LINK_OPTIONS)
+                get_target_property(_vals ${_qt_target} ${_prop})
+                if(_vals)
+                    string(REGEX REPLACE ";?-framework[ ;]+AGL" "" _vals "${_vals}")
+                    string(REGEX REPLACE "^;" "" _vals "${_vals}")
+                    set_target_properties(${_qt_target} PROPERTIES ${_prop} "${_vals}")
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+endif()
+
 add_executable(retro-browse-modern WIN32 MACOSX_BUNDLE modern_main.cpp)
 target_link_libraries(retro-browse-modern PRIVATE Qt6::Widgets Qt6::WebEngineWidgets)
 
