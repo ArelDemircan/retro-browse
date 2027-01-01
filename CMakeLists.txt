@@ -19,7 +19,7 @@ if(APPLE)
         OUTPUT_NAME "RetroBrowseModern"
         MACOSX_BUNDLE_BUNDLE_NAME "Retro Browse"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.retrobrowse.modern"
-        MACOSX_BUNDLE_BUNDLE_VERSION "0.8.0"
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.8.0"
+        MACOSX_BUNDLE_BUNDLE_VERSION "0.8.1"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.8.1"
     )
 endif()

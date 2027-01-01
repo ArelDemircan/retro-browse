@@ -6,6 +6,8 @@
 #include <QDialog>
 #include <QDir>
 #include <QFile>
+#include <QFileDevice>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -44,7 +46,7 @@
 
 namespace {
 
-constexpr const char* kAppVersion        = "0.8.0";
+constexpr const char* kAppVersion        = "0.8.1";
 constexpr const char* kBrandTitle        = "Retro Browse";
 constexpr const char* kNewTabUrl         = "retro:newtab";
 constexpr const char* kLatestApiUrl      = "https://api.github.com/repos/ArelDemircan/retro-browse/releases/latest";
@@ -114,6 +116,31 @@ QString sanitize_tsv(QString s) {
     return s.trimmed();
 }
 
+QString sanitize_download_name(const QString& raw) {
+    QString name = QFileInfo(raw).fileName().trimmed();
+    while (name.startsWith('.')) name.remove(0, 1);
+    name.replace('/', '_');
+    name.replace('\\', '_');
+    if (name.isEmpty() || name == "." || name == "..") return QStringLiteral("download.bin");
+    return name;
+}
+
+QString unique_download_name(const QString& dir, const QString& cleanName) {
+    QFileInfo fi(cleanName);
+    QString base = fi.completeBaseName();
+    QString ext = fi.suffix();
+    if (base.isEmpty()) base = QStringLiteral("download");
+
+    QString candidate = cleanName;
+    int counter = 1;
+    while (QFile::exists(dir + "/" + candidate)) {
+        candidate = ext.isEmpty()
+            ? QString("%1 (%2)").arg(base).arg(counter++)
+            : QString("%1 (%2).%3").arg(base).arg(counter++).arg(ext);
+    }
+    return candidate;
+}
+
 struct BookmarkItem {
     QString url;
     QString title;
@@ -163,6 +190,8 @@ struct BrowserStorage {
         for (const auto& b : bookmarks) {
             out << sanitize_tsv(b.url) << '\t' << sanitize_tsv(b.title) << '\n';
         }
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
     int find_bookmark(const QString& url) const {
@@ -218,6 +247,8 @@ struct BrowserStorage {
                 << sanitize_tsv(h.url) << '\t'
                 << sanitize_tsv(h.title) << '\n';
         }
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
     void add_history(const QString& url, const QString& title) {
@@ -303,6 +334,7 @@ struct ModernConfig {
         st.setValue("history_enabled", history_enabled);
         st.setValue("show_bookmarks_bar", show_bookmarks_bar);
         st.sync();
+        QFile::setPermissions(config_path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
     QUrl resolve_input(const QString& raw_in) const {
@@ -437,7 +469,7 @@ static void apply_engine_settings(QWebEngineProfile* profile, const ModernConfig
     ws->setAttribute(QWebEngineSettings::LocalStorageEnabled, cfg.cookies_enabled);
     ws->setAttribute(QWebEngineSettings::FullScreenSupportEnabled, true);
     ws->setAttribute(QWebEngineSettings::PluginsEnabled, true);
-    ws->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, true);
+    ws->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, false);
 }
 
 int main(int argc, char** argv) {
@@ -563,30 +595,49 @@ int main(int argc, char** argv) {
     dl_lay->addWidget(dl_clear);
     QObject::connect(dl_clear, &QPushButton::clicked, dl_list, &QListWidget::clear);
 
+    // Kullanici onayli ve cakismasiz indirme
     QObject::connect(profile, &QWebEngineProfile::downloadRequested, [&](QWebEngineDownloadRequest* req) {
+        const QString cleanName = sanitize_download_name(req->downloadFileName());
+        const QString sourceUrl = req->url().toDisplayString();
+
+        const auto ans = QMessageBox::question(
+            &win,
+            "İndirme Onayı",
+            QString("Bu dosya indirilsin mi?\n\nDosya: %1\nKaynak: %2\nKlasör: %3")
+                .arg(cleanName, sourceUrl, cfg.download_dir),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No
+        );
+        if (ans != QMessageBox::Yes) {
+            req->cancel();
+            win.statusBar()->showMessage("İndirme iptal edildi: " + cleanName, 3000);
+            return;
+        }
+
         QDir().mkpath(cfg.download_dir);
+        const QString finalName = unique_download_name(cfg.download_dir, cleanName);
         req->setDownloadDirectory(cfg.download_dir);
-        QString fname = req->downloadFileName();
-        if (fname.isEmpty()) fname = "download.bin";
-        auto* item = new QListWidgetItem("Downloading: " + fname, dl_list);
-        win.statusBar()->showMessage("Downloading: " + fname);
+        req->setDownloadFileName(finalName);
+
+        auto* item = new QListWidgetItem("Downloading: " + finalName, dl_list);
+        win.statusBar()->showMessage("Downloading: " + finalName);
         dl_dlg.show();
 
-        QObject::connect(req, &QWebEngineDownloadRequest::receivedBytesChanged, [req, item, fname]() {
+        QObject::connect(req, &QWebEngineDownloadRequest::receivedBytesChanged, [req, item, finalName]() {
             qint64 got = req->receivedBytes() / 1024;
             qint64 tot = req->totalBytes() / 1024;
-            if (tot > 0) item->setText(QString("Downloading: %1 (%2 / %3 KB)").arg(fname).arg(got).arg(tot));
-            else item->setText(QString("Downloading: %1 (%2 KB)").arg(fname).arg(got));
+            if (tot > 0) item->setText(QString("Downloading: %1 (%2 / %3 KB)").arg(finalName).arg(got).arg(tot));
+            else item->setText(QString("Downloading: %1 (%2 KB)").arg(finalName).arg(got));
         });
         QObject::connect(req, &QWebEngineDownloadRequest::stateChanged,
-                         [item, fname, &win, &cfg](QWebEngineDownloadRequest::DownloadState st) {
+                         [item, finalName, &win, &cfg](QWebEngineDownloadRequest::DownloadState st) {
             if (st == QWebEngineDownloadRequest::DownloadCompleted) {
-                item->setText("Completed: " + fname + " -> " + cfg.download_dir);
-                win.statusBar()->showMessage("Download completed: " + fname, 5000);
+                item->setText("Completed: " + finalName + " -> " + cfg.download_dir);
+                win.statusBar()->showMessage("Download completed: " + finalName, 5000);
             } else if (st == QWebEngineDownloadRequest::DownloadCancelled) {
-                item->setText("Cancelled: " + fname);
+                item->setText("Cancelled: " + finalName);
             } else if (st == QWebEngineDownloadRequest::DownloadInterrupted) {
-                item->setText("Failed: " + fname);
+                item->setText("Failed: " + finalName);
             }
         });
         req->accept();
@@ -594,6 +645,11 @@ int main(int argc, char** argv) {
 
     auto current_view = [tabs]() -> RetroWebView* {
         return dynamic_cast<RetroWebView*>(tabs->currentWidget());
+    };
+
+    auto set_url_bar_safe = [url_bar](const QString& text) {
+        url_bar->setText(text);
+        url_bar->setCursorPosition(0);
     };
 
     auto update_star_button = [&]() {
@@ -677,7 +733,7 @@ int main(int argc, char** argv) {
             view->is_newtab_page = is_nt;
             if (tabs->currentWidget() == view) {
                 if (is_nt) url_bar->clear();
-                else url_bar->setText(u.toString());
+                else set_url_bar_safe(u.toString());
                 update_star_button();
             }
         });
@@ -739,7 +795,7 @@ int main(int argc, char** argv) {
     QObject::connect(tabs, &QTabWidget::currentChanged, [&](int) {
         if (auto* v = current_view()) {
             if (v->is_newtab_page || v->url().toString() == kNewTabUrl) url_bar->clear();
-            else url_bar->setText(v->url().toString());
+            else set_url_bar_safe(v->url().toString());
         }
         update_star_button();
     });

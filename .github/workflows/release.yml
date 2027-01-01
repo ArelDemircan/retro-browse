@@ -7,14 +7,17 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (SHA-256)
-        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - name: Checkout repository
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF_NAME" "https://github.com/${REPO_NAME}.git" .
 
       - name: Install Linux dependencies
         run: |
@@ -25,14 +28,12 @@ jobs:
         run: |
           mkdir -p out/linux-modern out/linux-legacy
 
-          # 1) Modern surum
           cmake -B build-modern -DCMAKE_BUILD_TYPE=Release
           cmake --build build-modern -j
           cp build-modern/retro-browse-modern out/linux-modern/
           cp /etc/ssl/certs/ca-certificates.crt out/linux-modern/cacert.pem
           tar -C out/linux-modern -czf RetroBrowse-Modern-linux-x86_64.tar.gz .
 
-          # 2) Legacy surum
           g++ -std=c++11 -Os -Wall -Wextra legacy_main.cpp \
             -o out/linux-legacy/retro-browse-legacy \
             $(fltk-config --use-images --cxxflags --ldflags) $(pkg-config --cflags --libs libcurl)
@@ -40,7 +41,6 @@ jobs:
           cp /etc/ssl/certs/ca-certificates.crt out/linux-legacy/cacert.pem
           tar -C out/linux-legacy -czf RetroBrowse-Legacy-linux-x86_64.tar.gz .
 
-          # 3) Hafif cevrimici yukleyici (sifir harici kutuphane bagimliligi)
           g++ -std=c++17 -O2 -Wall -Wextra -static-libgcc -static-libstdc++ installer.cpp \
             -o RetroBrowse-Installer-linux-x86_64
           strip RetroBrowse-Installer-linux-x86_64
@@ -56,20 +56,23 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Checkout repository (SHA-256)
-        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - name: Checkout repository
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
+        run: git clone --depth 1 --branch $env:REF_NAME "https://github.com/$env:REPO_NAME.git" .
 
       - name: Install Qt6 WebEngine (MSVC)
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.8.*'
+          version: '6.11.3'
           arch: 'win64_msvc2022_64'
           modules: 'qtwebengine qtpositioning qtwebchannel'
 
       - name: Build Retro Browse Modern & Online Installer (MSVC)
         shell: pwsh
         run: |
-          # 1) Modern surum (Qt6 WebEngine)
           cmake -B build-modern -A x64
           cmake --build build-modern --config Release
           New-Item -ItemType Directory -Force -Path out\modern | Out-Null
@@ -77,9 +80,8 @@ jobs:
           windeployqt.exe --release --compiler-runtime out\modern\retro-browse-modern.exe
           Compress-Archive -Path out\modern\* -DestinationPath RetroBrowse-Modern-win64.zip -Force
 
-          # 2) Hafif cevrimici yukleyici (statik CRT /MT, sifir DLL)
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          cmd /c "`"$vsPath\Common7\Tools\VsDevCmd.bat`" -arch=amd64 && cl /nologo /EHsc /O2 /MT /std:c++17 /utf-8 installer_win.cpp /Fe:RetroBrowse-Installer.exe /link /SUBSYSTEM:WINDOWS"
+          cmd /c "`"$vsPath\Common7\Tools\VsDevCmd.bat`" -arch=amd64 && cl /nologo /EHsc /O2 /MT /std:c++17 /utf-8 installer_win.cpp /Fe:RetroBrowse-Installer.exe /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup MSYS2 UCRT64 (FLTK + libcurl)
@@ -119,8 +121,11 @@ jobs:
   build-macos:
     runs-on: macos-latest
     steps:
-      - name: Checkout repository (SHA-256)
-        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - name: Checkout repository
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF_NAME" "https://github.com/${REPO_NAME}.git" .
 
       - name: Install Qt6 WebEngine (macOS)
         uses: jurplel/install-qt-action@v4
@@ -128,7 +133,7 @@ jobs:
           host: 'mac'
           target: 'desktop'
           arch: 'clang_64'
-          version: '6.8.*'
+          version: '6.11.3'
           modules: 'qtwebengine qtpositioning qtwebchannel'
 
       - name: Build Retro Browse Modern (.app & .zip)
@@ -164,7 +169,7 @@ jobs:
           brew install fltk dylibbundler libpng jpeg-turbo
           BREW_PREFIX="$(brew --prefix)"
           APP_VER="${GITHUB_REF_NAME#v}"
-          [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+ ]] || APP_VER="0.6.0"
+          [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+ ]] || APP_VER="0.8.1"
 
           APP="out/macos/RetroBrowseLegacy.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -195,11 +200,11 @@ jobs:
       - name: Build macOS Online Installer (.dmg)
         run: |
           APP_VER="${GITHUB_REF_NAME#v}"
-          [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+ ]] || APP_VER="0.6.0"
+          [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+ ]] || APP_VER="0.8.1"
 
           INST_APP="out/macos-installer/RetroBrowseInstaller.app"
           mkdir -p "$INST_APP/Contents/MacOS" "$INST_APP/Contents/Resources"
-          swiftc -O installer_macos.swift -framework Cocoa \
+          swiftc -O installer_macos.swift -framework Cocoa -framework CryptoKit \
             -o "$INST_APP/Contents/MacOS/RetroBrowseInstaller"
 
           cat > "$INST_APP/Contents/Info.plist" <<PLIST
@@ -231,11 +236,19 @@ jobs:
     needs: [build-linux, build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-files
           merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum RetroBrowse-Modern-* RetroBrowse-Legacy-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

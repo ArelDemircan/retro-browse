@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,10 +17,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
-const std::string kModernUrl =
-    "https://github.com/ArelDemircan/retro-browse/releases/latest/download/RetroBrowse-Modern-linux-x86_64.tar.gz";
-const std::string kLegacyUrl =
-    "https://github.com/ArelDemircan/retro-browse/releases/latest/download/RetroBrowse-Legacy-linux-x86_64.tar.gz";
+const std::string kReleaseBase =
+    "https://github.com/ArelDemircan/retro-browse/releases/latest/download/";
+const std::string kModernAsset = "RetroBrowse-Modern-linux-x86_64.tar.gz";
+const std::string kLegacyAsset = "RetroBrowse-Legacy-linux-x86_64.tar.gz";
+const std::string kSumsAsset   = "SHA256SUMS.txt";
 
 struct SystemSpecs {
     double ramGB = 0.0;
@@ -40,7 +42,6 @@ SystemSpecs DetectSystem() {
         std::string rest;
         std::getline(mem, rest);
     }
-
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
     s.cpuCores = cores > 0 ? cores : 1;
     s.recommendModern = (s.ramGB >= 3.5 && s.cpuCores >= 2);
@@ -54,20 +55,13 @@ bool HasCommand(const std::string& cmd) {
 
 std::string RunCapture(const std::string& cmd, int& exitCode) {
     FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) {
-        exitCode = -1;
-        return "";
-    }
+    if (!pipe) { exitCode = -1; return ""; }
     std::string out;
     char buf[256];
-    while (fgets(buf, sizeof(buf), pipe) != nullptr) {
-        out += buf;
-    }
+    while (fgets(buf, sizeof(buf), pipe) != nullptr) out += buf;
     int status = pclose(pipe);
     exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
-        out.pop_back();
-    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
     return out;
 }
 
@@ -79,6 +73,35 @@ std::string ShellQuote(const std::string& s) {
     }
     out += "'";
     return out;
+}
+
+std::string ToLower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string FindExpectedSha256(const fs::path& sumsPath, const std::string& assetName) {
+    std::ifstream f(sumsPath);
+    std::string line;
+    while (std::getline(f, line)) {
+        std::istringstream iss(line);
+        std::string hash, fname;
+        if (!(iss >> hash >> fname)) continue;
+        if (!fname.empty() && fname[0] == '*') fname.erase(0, 1);
+        if (fname == assetName && hash.size() == 64) return ToLower(hash);
+    }
+    return "";
+}
+
+bool VerifySha256(const fs::path& filePath, const std::string& expectedHex) {
+    if (expectedHex.size() != 64 || !HasCommand("sha256sum")) return false;
+    int code = -1;
+    std::string out = RunCapture("sha256sum " + ShellQuote(filePath.string()), code);
+    if (code != 0) return false;
+    std::istringstream iss(out);
+    std::string actual;
+    iss >> actual;
+    return ToLower(actual) == ToLower(expectedHex);
 }
 
 fs::path FindExecutable(const fs::path& root, const std::string& targetName) {
@@ -122,55 +145,76 @@ bool CreateDesktopEntry(const fs::path& home, bool modern, const fs::path& execP
     return true;
 }
 
-bool DownloadAndExtract(const std::string& url, const fs::path& installDir, bool useZenity) {
-    std::error_code ec;
-    fs::path tmpDir = fs::temp_directory_path(ec) / ("retro-browse-install-" + std::to_string(getpid()));
-    fs::create_directories(tmpDir, ec);
-    fs::path archive = tmpDir / "package.tar.gz";
-    fs::path statusFile = tmpDir / "status.txt";
-
-    fs::remove_all(installDir, ec);
-    fs::create_directories(installDir, ec);
-
-    std::string dlCmd;
+bool DownloadFile(const std::string& url, const fs::path& dest, bool quiet) {
+    std::string cmd;
     if (HasCommand("curl")) {
-        dlCmd = "curl -fSL " + std::string(useZenity ? "-sS " : "--progress-bar ") +
-                "-o " + ShellQuote(archive.string()) + " " + ShellQuote(url);
+        cmd = "curl -fSL " + std::string(quiet ? "-sS " : "--progress-bar ") +
+              "-o " + ShellQuote(dest.string()) + " " + ShellQuote(url);
     } else if (HasCommand("wget")) {
-        dlCmd = "wget " + std::string(useZenity ? "-q " : "--show-progress ") +
-                "-O " + ShellQuote(archive.string()) + " " + ShellQuote(url);
+        cmd = "wget " + std::string(quiet ? "-q " : "--show-progress ") +
+              "-O " + ShellQuote(dest.string()) + " " + ShellQuote(url);
     } else {
         std::cerr << "Hata: Sistemde 'curl' veya 'wget' bulunamadi.\n";
+        return false;
+    }
+    return std::system(cmd.c_str()) == 0;
+}
+
+bool DownloadVerifyAndExtract(const std::string& assetName, const fs::path& installDir, bool useZenity, std::string& errOut) {
+    char tmpl[] = "/tmp/retro-browse-install-XXXXXX";
+    char* created = mkdtemp(tmpl);
+    if (!created) {
+        errOut = "Guvenli gecici klasor (mkdtemp) olusturulamadi.";
+        return false;
+    }
+
+    std::error_code ec;
+    fs::path tmpDir(created);
+    fs::path archive = tmpDir / assetName;
+    fs::path sumsFile = tmpDir / kSumsAsset;
+
+    const std::string pkgUrl  = kReleaseBase + assetName;
+    const std::string sumsUrl = kReleaseBase + kSumsAsset;
+
+    if (!useZenity) std::cout << "\nSHA-256 dogrulama listesi indiriliyor...\n";
+    if (!DownloadFile(sumsUrl, sumsFile, true)) {
+        errOut = "SHA256SUMS.txt indirilemedi. Paket guvenligi dogrulanamadigi icin kurulum durduruldu.";
         fs::remove_all(tmpDir, ec);
         return false;
     }
 
-    std::string extractCmd =
-        "tar -xzf " + ShellQuote(archive.string()) + " -C " + ShellQuote(installDir.string());
-
-    bool ok = false;
-    if (useZenity) {
-        std::string script =
-            "( echo '# GitHub Releases uzerinden paket indiriliyor...'; " +
-            dlCmd + " && echo '# Arsiv cikariliyor...' && " + extractCmd +
-            "; echo $? > " + ShellQuote(statusFile.string()) +
-            " ) | zenity --progress --pulsate --auto-close --no-cancel "
-            "--title='Retro Browse Yukleyici' --width=420";
-        std::system(script.c_str());
-
-        std::ifstream sf(statusFile);
-        int code = 1;
-        if (sf >> code) ok = (code == 0);
-    } else {
-        std::cout << "\nGitHub Releases uzerinden indiriliyor...\n";
-        if (std::system(dlCmd.c_str()) == 0) {
-            std::cout << "Arsiv cikariliyor: " << installDir.string() << "\n";
-            ok = (std::system(extractCmd.c_str()) == 0);
-        }
+    std::string expectedHash = FindExpectedSha256(sumsFile, assetName);
+    if (expectedHash.empty()) {
+        errOut = "SHA256SUMS.txt icinde " + assetName + " kaydi bulunamadi.";
+        fs::remove_all(tmpDir, ec);
+        return false;
     }
 
+    if (!useZenity) std::cout << "Paket indiriliyor: " << assetName << "\n";
+    bool dlOk = DownloadFile(pkgUrl, archive, useZenity);
+    if (!dlOk) {
+        errOut = "Paket indirilemedi. Internet baglantinizi kontrol edin.";
+        fs::remove_all(tmpDir, ec);
+        return false;
+    }
+
+    if (!useZenity) std::cout << "SHA-256 butunluk kontrolu yapiliyor...\n";
+    if (!VerifySha256(archive, expectedHash)) {
+        errOut = "SHA-256 dogrulamasi basarisiz! Indirilen dosya bozuk veya degistirilmis olabilir.";
+        fs::remove_all(tmpDir, ec);
+        return false;
+    }
+
+    fs::remove_all(installDir, ec);
+    fs::create_directories(installDir, ec);
+
+    std::string extractCmd =
+        "tar -xzf " + ShellQuote(archive.string()) + " -C " + ShellQuote(installDir.string());
+    bool exOk = (std::system(extractCmd.c_str()) == 0);
+    if (!exOk) errOut = "Arsiv cikarilamadi.";
+
     fs::remove_all(tmpDir, ec);
-    return ok;
+    return exOk;
 }
 
 } // namespace
@@ -195,7 +239,6 @@ int main(int argc, char* argv[]) {
 
     bool hasDisplay = (std::getenv("DISPLAY") != nullptr || std::getenv("WAYLAND_DISPLAY") != nullptr);
     bool useZenity = !forceCli && hasDisplay && HasCommand("zenity");
-
     bool chooseModern = specs.recommendModern;
 
     if (!forcedEdition.empty()) {
@@ -219,9 +262,7 @@ int main(int argc, char* argv[]) {
 
         int code = 0;
         std::string choice = RunCapture(cmd, code);
-        if (code != 0 || choice.empty()) {
-            return 0; // Kullanici iptal etti
-        }
+        if (code != 0 || choice.empty()) return 0;
         chooseModern = (choice == "Modern");
     } else {
         std::cout << "==============================================\n";
@@ -242,27 +283,27 @@ int main(int argc, char* argv[]) {
         else if (line == "2") chooseModern = false;
     }
 
-    const std::string url = chooseModern ? kModernUrl : kLegacyUrl;
-    const std::string subDir = chooseModern ? "modern" : "legacy";
+    const std::string asset   = chooseModern ? kModernAsset : kLegacyAsset;
+    const std::string subDir  = chooseModern ? "modern" : "legacy";
     const std::string binName = chooseModern ? "retro-browse-modern" : "retro-browse-legacy";
     const std::string appName = chooseModern ? "Retro Browse Modern" : "Retro Browse Legacy";
 
     fs::path installDir = home / ".local" / "share" / "retro-browse" / subDir;
+    std::string errMsg;
 
-    if (!DownloadAndExtract(url, installDir, useZenity)) {
-        std::string err = "Paket indirilemedi veya acilamadi. Internet baglantinizi ve GitHub Releases dosyasini kontrol edin.";
+    if (!DownloadVerifyAndExtract(asset, installDir, useZenity, errMsg)) {
         if (useZenity) {
-            std::string cmd = "zenity --error --title='Retro Browse Yukleyici' --text=" + ShellQuote(err);
+            std::string cmd = "zenity --error --title='Retro Browse Yukleyici' --text=" + ShellQuote(errMsg);
             std::system(cmd.c_str());
         } else {
-            std::cerr << "Hata: " << err << "\n";
+            std::cerr << "Hata: " << errMsg << "\n";
         }
         return 1;
     }
 
     fs::path binPath = FindExecutable(installDir, binName);
     if (binPath.empty()) {
-        std::string err = "Kurulan arsiv icinde '" + binName + "' calistirilabilir dosyasi bulunamadi.";
+        std::string err = "Kurulan arsiv icinde '" + binName + "' dosyasi bulunamadi.";
         if (useZenity) {
             std::string cmd = "zenity --error --title='Retro Browse Yukleyici' --text=" + ShellQuote(err);
             std::system(cmd.c_str());
@@ -274,7 +315,6 @@ int main(int argc, char* argv[]) {
 
     chmod(binPath.c_str(), 0755);
 
-    // ~/.local/bin altina kisayol baglantisi olustur
     fs::path localBin = home / ".local" / "bin";
     std::error_code ec;
     fs::create_directories(localBin, ec);
@@ -287,11 +327,11 @@ int main(int argc, char* argv[]) {
 
     CreateDesktopEntry(home, chooseModern, binPath);
 
-    std::string doneMsg = appName + " basariyla kuruldu!\nKonum: " + installDir.string();
+    std::string doneMsg = appName + " basariyla kuruldu ve SHA-256 dogrulandi!\nKonum: " + installDir.string();
     if (useZenity) {
         std::string ask =
             "zenity --question --title='Kurulum Tamamlandi' --text=" +
-            ShellQuote(doneMsg + "\n\nSimdi baslatilsin mi?") + " --width=420";
+            ShellQuote(doneMsg + "\n\nSimdi baslatilsin mi?") + " --width=440";
         if (std::system(ask.c_str()) == 0) {
             std::string launch = "nohup " + ShellQuote(binPath.string()) + " >/dev/null 2>&1 &";
             std::system(launch.c_str());

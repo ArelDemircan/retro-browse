@@ -12,6 +12,7 @@
   #include <windows.h>
 #else
   #include <sys/stat.h>
+  #include <unistd.h>
 #endif
 
 #include <FL/Fl.H>
@@ -25,6 +26,7 @@
 #include <FL/Fl_Input.H>
 #include <FL/Fl_Tabs.H>
 #include <FL/Fl_Window.H>
+#include <FL/fl_ask.H>
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -38,14 +40,14 @@
 #include <string>
 #include <vector>
 
-static const char* kLegacyVersion = "0.8.0";
+static const char* kLegacyVersion = "0.8.1";
 static const char* kBrandTitle    = "Retro Browse";
 static const char* kLatestApiUrl  = "https://api.github.com/repos/ArelDemircan/retro-browse/releases/latest";
 static const char* kReleasesUrl   = "https://github.com/ArelDemircan/retro-browse/releases/latest";
 
-static const std::size_t kMaxTabHistory   = 40;
-static const std::size_t kMaxSavedHistory = 500;
-static const std::size_t kKeepTail        = 24;
+static const std::size_t kMaxTabHistory    = 40;
+static const std::size_t kMaxSavedHistory  = 500;
+static const std::size_t kKeepTail         = 24;
 static const std::size_t kMaxDownloadBytes = 25 * 1024 * 1024;
 
 struct SearchEngineDef {
@@ -127,12 +129,19 @@ static bool file_exists(const std::string& p) {
     std::fclose(f);
     return true;
 }
+static void restrict_file_perms(const std::string& p) {
+#if !defined(_WIN32)
+    chmod(p.c_str(), 0600);
+#else
+    (void)p;
+#endif
+}
 static void make_dir_one(const std::string& d) {
 #if defined(_WIN32)
     if (d.size() == 2 && d[1] == ':') return;
     _mkdir(d.c_str());
 #else
-    mkdir(d.c_str(), 0755);
+    mkdir(d.c_str(), 0700);
 #endif
 }
 static void ensure_dir(const std::string& path) {
@@ -151,11 +160,12 @@ static std::string get_home_dir() {
     const char* h2 = std::getenv("HOME");
     return (h2 && *h2) ? std::string(h2) : ".";
 }
+// Calisma klasorunden (./cacert.pem) sertifika yuklenmez; Linux'ta /proc/self/exe kullanilir
 static std::string find_ca_bundle(const char* argv0) {
     (void)argv0;
     const char* env_ca = std::getenv("RETRO_CA_BUNDLE");
     if (env_ca && *env_ca && file_exists(env_ca)) return std::string(env_ca);
-    std::string dir = ".";
+    std::string dir;
 #if defined(_WIN32)
     char buf[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, buf, MAX_PATH);
@@ -164,17 +174,22 @@ static std::string find_ca_bundle(const char* argv0) {
         std::size_t p = full.find_last_of("/\\");
         if (p != std::string::npos) dir = full.substr(0, p);
     }
-#else
-    if (argv0 && *argv0) {
-        std::string a(argv0);
-        std::size_t p = a.find_last_of("/\\");
-        if (p != std::string::npos) dir = (p == 0 ? "/" : a.substr(0, p));
+#elif defined(__linux__)
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        std::string full(buf);
+        std::size_t p = full.find_last_of('/');
+        if (p != std::string::npos) dir = (p == 0 ? "/" : full.substr(0, p));
     }
 #endif
-    const char* rels[] = { "/cacert.pem", "/../share/retro-browse/cacert.pem" };
-    for (std::size_t i = 0; i < 2; ++i) {
-        std::string c = dir + rels[i];
-        if (file_exists(c)) return c;
+    if (!dir.empty()) {
+        const char* rels[] = { "/cacert.pem", "/../share/retro-browse/cacert.pem" };
+        for (std::size_t i = 0; i < 2; ++i) {
+            std::string c = dir + rels[i];
+            if (file_exists(c)) return c;
+        }
     }
     return "";
 }
@@ -281,6 +296,8 @@ struct LegacyConfig {
           << "max_js_kb=" << max_js_kb << "\n"
           << "cookies_enabled=" << (cookies_enabled ? "1" : "0") << "\n"
           << "history_enabled=" << (history_enabled ? "1" : "0") << "\n";
+        f.close();
+        restrict_file_perms(path());
     }
 };
 
@@ -359,7 +376,26 @@ static std::string suggest_filename(const std::string& url) {
         unsigned char c = static_cast<unsigned char>(name[i]);
         if (std::isalnum(c) || c == '.' || c == '-' || c == '_') safe += static_cast<char>(c);
     }
+    while (!safe.empty() && safe[0] == '.') safe.erase(0, 1);
     return safe.empty() ? "download.bin" : safe;
+}
+static std::string unique_dest_path(const std::string& dir, const std::string& raw_name) {
+    std::string name = raw_name;
+    while (!name.empty() && name[0] == '.') name.erase(0, 1);
+    if (name.empty()) name = "download.bin";
+
+    std::size_t dot = name.rfind('.');
+    std::string base = (dot == std::string::npos) ? name : name.substr(0, dot);
+    std::string ext  = (dot == std::string::npos) ? "" : name.substr(dot);
+
+    std::string candidate = dir + "/" + name;
+    int idx = 1;
+    while (file_exists(candidate) || file_exists(candidate + ".part")) {
+        std::ostringstream oss;
+        oss << dir << "/" << base << " (" << idx++ << ")" << ext;
+        candidate = oss.str();
+    }
+    return candidate;
 }
 
 class StreamScriptFilter {
@@ -693,7 +729,7 @@ struct AppState {
     LegacyConfig cfg;
     std::vector<BookmarkEntry> bookmarks;
     std::vector<HistoryEntry> saved_history;
-    std::string ca_bundle, pending_url;
+    std::string ca_bundle, pending_url, pending_dl_url;
     std::string update_tag, update_url;
 
     AppState()
@@ -739,6 +775,8 @@ static void save_bookmarks(const AppState* app) {
     for (std::size_t i = 0; i < app->bookmarks.size(); ++i) {
         f << sanitize_tsv(app->bookmarks[i].url) << "\t" << sanitize_tsv(app->bookmarks[i].title) << "\n";
     }
+    f.close();
+    restrict_file_perms(app->cfg.bookmarks_path());
 }
 static void load_history(AppState* app) {
     app->saved_history.clear();
@@ -776,6 +814,8 @@ static void save_history(const AppState* app) {
           << sanitize_tsv(app->saved_history[i].url) << "\t"
           << sanitize_tsv(app->saved_history[i].title) << "\n";
     }
+    f.close();
+    restrict_file_perms(app->cfg.history_path());
 }
 static void record_history(AppState* app, const std::string& url, const std::string& title) {
     if (!app->cfg.history_enabled || url.empty() || url == "retro:home" || url == "retro:newtab") return;
@@ -802,6 +842,7 @@ static void update_chrome(AppState* app) {
     TabPage* t = current_tab(app);
     if (!t) return;
     app->url_input->value(t->current_url == "retro:home" ? "" : t->current_url.c_str());
+    app->url_input->position(0);
     app->status->copy_label(t->status_text.c_str());
     if (t->history_index > 0) app->back_btn->activate(); else app->back_btn->deactivate();
     if (t->history_index + 1 < static_cast<int>(t->history.size())) app->fwd_btn->activate();
@@ -855,24 +896,42 @@ static std::string resolve_user_input(AppState* app, const std::string& raw_in) 
     return std::string(eng.search_prefix) + q;
 }
 static void apply_cookie_opts(AppState* app) {
-    if (!app->cfg.cookies_enabled) return;
+    if (!app->cfg.cookies_enabled) {
+        curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "ALL");
+        return;
+    }
     ensure_dir(app->cfg.config_dir());
     std::string cpath = app->cfg.cookie_path();
     curl_easy_setopt(app->curl, CURLOPT_COOKIEFILE, cpath.c_str());
     curl_easy_setopt(app->curl, CURLOPT_COOKIEJAR, cpath.c_str());
 }
+static void flush_cookies_secure(AppState* app) {
+    if (app->cfg.cookies_enabled) {
+        curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "FLUSH");
+        restrict_file_perms(app->cfg.cookie_path());
+    }
+}
 static void download_file(AppState* app, const std::string& url) {
     std::string blocked = check_blocked_url(url);
     app->dl_win->show();
     if (!blocked.empty()) { app->dl_list->add(("Blocked: " + blocked).c_str()); return; }
-    ensure_dir(app->cfg.download_dir);
+
     std::string fname = suggest_filename(url);
-    std::string dest = app->cfg.download_dir + "/" + fname;
-    std::FILE* fp = std::fopen(dest.c_str(), "wb");
-    if (!fp) { app->dl_list->add(("Failed: cannot create " + dest).c_str()); return; }
+    int ans = fl_choice("Bu dosya indirilsin mi?\n\nDosya: %s\nKlasor: %s",
+                        "Iptal", "Indir", NULL, fname.c_str(), app->cfg.download_dir.c_str());
+    if (ans != 1) {
+        app->dl_list->add(("Cancelled by user: " + fname).c_str());
+        return;
+    }
+
+    ensure_dir(app->cfg.download_dir);
+    std::string dest = unique_dest_path(app->cfg.download_dir, fname);
+    std::string tmp  = dest + ".part";
+    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) { app->dl_list->add(("Failed: cannot create " + tmp).c_str()); return; }
 
     app->dl_list->add(("Downloading: " + fname + " ...").c_str());
-    Fl::check();
+    Fl::flush();
 
     FileDlCtx dctx(fp);
     curl_easy_reset(app->curl);
@@ -883,23 +942,34 @@ static void download_file(AppState* app, const std::string& url) {
     curl_easy_setopt(app->curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(app->curl, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(app->curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowse/0.8");
+    curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowse/0.8.1");
     if (!app->ca_bundle.empty()) curl_easy_setopt(app->curl, CURLOPT_CAINFO, app->ca_bundle.c_str());
     CURLcode res = curl_easy_perform(app->curl);
-    if (app->cfg.cookies_enabled) curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "FLUSH");
+    flush_cookies_secure(app);
     std::fclose(fp);
 
     if (dctx.overflow) {
-        std::remove(dest.c_str());
+        std::remove(tmp.c_str());
         app->dl_list->add(("Cancelled: " + fname + " exceeds 25 MB limit").c_str());
     } else if (res != CURLE_OK) {
-        std::remove(dest.c_str());
+        std::remove(tmp.c_str());
         app->dl_list->add(("Failed: " + fname + " (" + curl_easy_strerror(res) + ")").c_str());
+    } else if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        app->dl_list->add(("Failed: could not save " + dest).c_str());
     } else {
         std::ostringstream oss;
         oss << "Completed: " << fname << " (" << (dctx.bytes / 1024) << " KB) -> " << dest;
         app->dl_list->add(oss.str().c_str());
     }
+}
+
+static void deferred_dl_cb(void* data) {
+    AppState* app = static_cast<AppState*>(data);
+    if (!app || app->pending_dl_url.empty()) return;
+    std::string u = app->pending_dl_url;
+    app->pending_dl_url.clear();
+    download_file(app, u);
 }
 
 static void refresh_home_tabs(AppState* app) {
@@ -957,7 +1027,7 @@ static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_u
             tab->status_text = "Blocked (0 bytes)";
         } else {
             app->status->copy_label("Loading...");
-            Fl::check();
+            Fl::flush(); // Olay dongusunu isletmeden sadece ekrani gunceller (use-after-free onlemi)
             FetchContext ctx(app->cfg.max_fetch_kb * 1024, app->cfg.max_js_kb * 1024, 240000);
             curl_easy_reset(app->curl);
             apply_cookie_opts(app);
@@ -971,10 +1041,10 @@ static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_u
             curl_easy_setopt(app->curl, CURLOPT_TIMEOUT, 15L);
             curl_easy_setopt(app->curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(app->curl, CURLOPT_ACCEPT_ENCODING, "");
-            curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowse/0.8");
+            curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowse/0.8.1");
             if (!app->ca_bundle.empty()) curl_easy_setopt(app->curl, CURLOPT_CAINFO, app->ca_bundle.c_str());
             CURLcode res = curl_easy_perform(app->curl);
-            if (app->cfg.cookies_enabled) curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "FLUSH");
+            flush_cookies_secure(app);
             ctx.js_filter.finish();
 
             char* eff_cstr = NULL;
@@ -983,9 +1053,10 @@ static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_u
             final_url = eff;
 
             if (ctx.abort_kind == ABORT_DOWNLOAD_FILE) {
-                download_file(app, eff);
-                tab->status_text = "Sent to Downloads (" + ctx.abort_msg + ")";
+                tab->status_text = "Download prompt (" + ctx.abort_msg + ")";
                 update_chrome(app);
+                app->pending_dl_url = eff;
+                Fl::add_timeout(0.01, deferred_dl_cb, app);
                 return;
             } else if (ctx.abort_kind == ABORT_BLOCKED_JS) {
                 std::string h = "<html><body><h1>JavaScript Blocked</h1><p>" + escape_html(ctx.abort_msg) + "</p></body></html>";
@@ -1076,7 +1147,7 @@ static void check_updates(AppState* app, bool show_uptodate_status) {
     struct curl_slist* hdrs = curl_slist_append(NULL, "Accept: application/vnd.github+json");
     curl_easy_setopt(c, CURLOPT_URL, kLatestApiUrl);
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "RetroBrowse/0.8");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "RetroBrowse/0.8.1");
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, string_write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
@@ -1295,6 +1366,9 @@ static void set_save_cb(Fl_Widget* w, void* data) {
     if (mj >= 8) app->cfg.max_js_kb = static_cast<std::size_t>(mj);
     app->cfg.cookies_enabled = (app->set_cookies->value() != 0);
     app->cfg.history_enabled = (app->set_history->value() != 0);
+    if (!app->cfg.cookies_enabled) {
+        curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "ALL");
+    }
     app->cfg.save();
 
     refresh_home_tabs(app);

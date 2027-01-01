@@ -1,7 +1,10 @@
 import Cocoa
+import CryptoKit
 
-private let kModernURL = URL(string: "https://github.com/ArelDemircan/retro-browse/releases/latest/download/RetroBrowse-Modern-macos.zip")!
-private let kLegacyURL = URL(string: "https://github.com/ArelDemircan/retro-browse/releases/latest/download/RetroBrowse-Legacy-macos.zip")!
+private let kReleaseBase = "https://github.com/ArelDemircan/retro-browse/releases/latest/download/"
+private let kModernAsset = "RetroBrowse-Modern-macos.zip"
+private let kLegacyAsset = "RetroBrowse-Legacy-macos.zip"
+private let kSumsAsset   = "SHA256SUMS.txt"
 
 struct SystemSpecs {
     let ramGB: Double
@@ -17,6 +20,33 @@ struct SystemSpecs {
         let modern = (ver.majorVersion >= 13) && (ram >= 3.5) && (cores >= 2)
         return SystemSpecs(ramGB: ram, cpuCores: cores, osText: osStr, recommendModern: modern)
     }
+}
+
+private func computeSHA256(fileURL: URL) throws -> String {
+    let handle = try FileHandle(forReadingFrom: fileURL)
+    defer { try? handle.close() }
+    var hasher = SHA256()
+    while autoreleasepool(invoking: {
+        let chunk = handle.readData(ofLength: 1024 * 1024)
+        guard !chunk.isEmpty else { return false }
+        hasher.update(data: chunk)
+        return true
+    }) {}
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+private func parseExpectedSHA256(from text: String, assetName: String) -> String? {
+    for rawLine in text.components(separatedBy: .newlines) {
+        let parts = rawLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard parts.count >= 2 else { continue }
+        let hash = String(parts[0]).lowercased()
+        var name = String(parts[1])
+        if name.hasPrefix("*") { name.removeFirst() }
+        if name == assetName && hash.count == 64 {
+            return hash
+        }
+    }
+    return nil
 }
 
 final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownloadDelegate {
@@ -35,6 +65,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownlo
     private var isInstalling = false
     private var selectedModern = true
     private var launchAfter = true
+    private var expectedSHA256 = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildUI()
@@ -135,16 +166,39 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownlo
         isInstalling = true
         launchAfter = (chkLaunch.state == .on)
         setControlsEnabled(false)
-
-        updateStatus("GitHub Releases sunucusuna bağlanılıyor...")
+        updateStatus("SHA-256 doğrulama listesi indiriliyor...")
         setIndeterminate(true)
 
-        let url = selectedModern ? kModernURL : kLegacyURL
+        let assetName = selectedModern ? kModernAsset : kLegacyAsset
+        let sumsURL = URL(string: kReleaseBase + kSumsAsset)!
+        let pkgURL  = URL(string: kReleaseBase + assetName)!
+
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        downloadTask = session?.downloadTask(with: url)
-        downloadTask?.resume()
+
+        let sumTask = session?.dataTask(with: sumsURL) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.finishWithError("SHA256SUMS.txt indirilemedi: \(error.localizedDescription)")
+                return
+            }
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                self.finishWithError("SHA256SUMS.txt bulunamadı (HTTP \(http.statusCode)).")
+                return
+            }
+            guard let data = data,
+                  let text = String(data: data, encoding: .utf8),
+                  let hash = parseExpectedSHA256(from: text, assetName: assetName) else {
+                self.finishWithError("SHA256SUMS.txt içinde \(assetName) özeti bulunamadı.")
+                return
+            }
+            self.expectedSHA256 = hash
+            self.updateStatus("Paket indiriliyor: \(assetName)...")
+            self.downloadTask = self.session?.downloadTask(with: pkgURL)
+            self.downloadTask?.resume()
+        }
+        sumTask?.resume()
     }
 
     @objc private func onCancel() {
@@ -188,8 +242,6 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownlo
         }
     }
 
-    // MARK: - URLSessionDownloadDelegate
-
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         let dlMB = Double(totalBytesWritten) / (1024.0 * 1024.0)
@@ -212,7 +264,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownlo
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
-            finishWithError("Sunucu hatası (HTTP \(http.statusCode)). GitHub Releases paketini kontrol edin.")
+            finishWithError("Sunucu hatası (HTTP \(http.statusCode)).")
             return
         }
 
@@ -233,9 +285,21 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownlo
             guard let self = self else { return }
             defer { try? fm.removeItem(at: workDir) }
 
-            self.updateStatus("Arşiv çıkarılıyor...")
+            self.updateStatus("SHA-256 bütünlük doğrulaması yapılıyor...")
             self.setIndeterminate(true)
 
+            do {
+                let actualHash = try computeSHA256(fileURL: zipURL)
+                guard actualHash == self.expectedSHA256 else {
+                    self.finishWithError("SHA-256 doğrulaması başarısız! Paket bozuk veya değiştirilmiş.")
+                    return
+                }
+            } catch {
+                self.finishWithError("SHA-256 hesaplanamadı: \(error.localizedDescription)")
+                return
+            }
+
+            self.updateStatus("Arşiv çıkarılıyor...")
             let ditto = Process()
             ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
             ditto.arguments = ["-xk", zipURL.path, extractDir.path]
@@ -290,18 +354,12 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, URLSessionDownlo
                 return
             }
 
-            // İndirilen paketin karantina özniteliğini temizle
-            let xattr = Process()
-            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            xattr.arguments = ["-dr", "com.apple.quarantine", destApp.path]
-            try? xattr.run()
-            xattr.waitUntilExit()
-
+            // Gatekeeper karantina ozniteligine dokunulmaz (guvenlik geregi)
             DispatchQueue.main.async {
                 self.isInstalling = false
                 self.setIndeterminate(false)
                 self.progressBar.doubleValue = 100
-                self.statusLabel.stringValue = "Kurulum tamamlandı! (\(destApp.path))"
+                self.statusLabel.stringValue = "Kurulum tamamlandı ve doğrulandı! (\(destApp.path))"
                 self.btnCancel.title = "Kapat"
                 self.btnCancel.isEnabled = true
 
