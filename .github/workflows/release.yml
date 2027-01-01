@@ -124,25 +124,30 @@ jobs:
 
       - name: Build Retro Browse Modern (.app)
         run: |
-          mkdir -p out/macos
-          python3 -c '
-          import os, pathlib, re
-          root = pathlib.Path(os.environ["QT_ROOT_DIR"]) / "lib" / "cmake"
-          for f in root.rglob("*.cmake"):
-              txt = f.read_text(encoding="utf-8", errors="ignore")
-              if "AGL" in txt:
-                  new = re.sub(r"\x22?-framework\x22?[ ;]+\x22?AGL\x22?", "", txt)
-                  new = re.sub(r"-Wl,-framework,AGL", "", new)
-                  if new != txt:
-                      f.write_text(new, encoding="utf-8")
-                      print("Patched:", f)
-          '
-          cmake -B build-modern -DCMAKE_BUILD_TYPE=Release
-          find build-modern -name link.txt -exec sed -i '' -e 's/-framework[[:space:]]*AGL//g' -e 's/-Wl,-framework,AGL//g' {} +
+          mkdir -p out/macos /tmp/agl-stub/AGL.framework
+          clang -dynamiclib -x c /dev/null -o /tmp/agl-stub/AGL.framework/AGL -install_name /System/Library/Frameworks/AGL.framework/Versions/A/AGL
+          cat <<'WRAP' > /tmp/clangxx-no-agl
+          #!/usr/bin/env python3
+          import os, sys
+          args, argv, i = [], sys.argv[1:], 0
+          while i < len(argv):
+              if argv[i] == "-framework" and i + 1 < len(argv) and argv[i + 1] == "AGL":
+                  i += 2
+                  continue
+              if argv[i] == "-Wl,-framework,AGL" or argv[i].endswith("/AGL.framework"):
+                  i += 1
+                  continue
+              args.append(argv[i])
+              i += 1
+          os.execv("/usr/bin/clang++", ["/usr/bin/clang++"] + args)
+          WRAP
+          chmod +x /tmp/clangxx-no-agl
+          cmake -B build-modern -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=/tmp/clangxx-no-agl \
+            -DCMAKE_EXE_LINKER_FLAGS="-F/tmp/agl-stub -Wl,-dead_strip_dylibs"
           cmake --build build-modern -j
           cp -R build-modern/RetroBrowseModern.app out/macos/
           macdeployqt out/macos/RetroBrowseModern.app -always-overwrite
-
       - name: Build Retro Browse Legacy (.app)
         run: |
           brew install fltk dylibbundler
