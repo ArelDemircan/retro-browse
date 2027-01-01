@@ -63,31 +63,50 @@ jobs:
           REPO_NAME: ${{ github.repository }}
         run: git clone --depth 1 --branch $env:REF_NAME "https://github.com/$env:REPO_NAME.git" .
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           architecture: 'x64'
 
-      - name: Install Qt6 WebEngine (MSVC)
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.11.3'
-          host: 'windows'
-          target: 'desktop'
-          arch: 'win64_msvc2022_64'
-          modules: 'qtwebengine qtpositioning qtwebchannel'
-          setup-python: 'false'
-          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@076e1659807d0b362a3ed684d54c2e9c775eb9c7'
+      - name: Install Qt6 WebEngine (MSVC via aqtinstall)
+        shell: pwsh
+        run: |
+          $py = "$env:pythonLocation\python.exe"
+          & $py --version
+          & $py -m pip install --upgrade pip aqtinstall
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $qtRoot = "$env:RUNNER_TEMP\Qt"
+          $allVers = (& $py -m aqt list-qt windows desktop) -split '\s+' | Where-Object { $_ -match '^6\.\d+\.\d+$' }
+          $ver = if ($allVers -contains '6.11.3') { '6.11.3' } else { $allVers | Select-Object -Last 1 }
+          $archs = (& $py -m aqt list-qt windows desktop --arch $ver) -split '\s+'
+          $arch = ($archs | Where-Object { $_ -match '^win64_msvc.*_64$' } | Select-Object -Last 1)
+          if (-not $arch) { $arch = 'win64_msvc2022_64' }
+
+          Write-Host "Installing Qt $ver ($arch) into $qtRoot"
+          & $py -m aqt install-qt windows desktop $ver $arch -m qtwebengine qtpositioning qtwebchannel -O "$qtRoot"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $qtDir = (Get-ChildItem -Directory "$qtRoot\$ver" | Select-Object -First 1).FullName
+          Write-Host "Qt6 installed at: $qtDir"
+          "Qt6_DIR=$qtDir\lib\cmake\Qt6" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "QT_ROOT_DIR=$qtDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_PREFIX_PATH=$qtDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$qtDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Build Retro Browse Modern & Online Installer (MSVC)
         shell: pwsh
         run: |
           cmake -B build-modern -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-modern --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           New-Item -ItemType Directory -Force -Path out\modern | Out-Null
           Copy-Item build-modern\Release\retro-browse-modern.exe out\modern\
           windeployqt.exe --release --compiler-runtime out\modern\retro-browse-modern.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path out\modern\* -DestinationPath RetroBrowse-Modern-win64.zip -Force
 
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
@@ -137,21 +156,35 @@ jobs:
           REPO_NAME: ${{ github.repository }}
         run: git clone --depth 1 --branch "$REF_NAME" "https://github.com/${REPO_NAME}.git" .
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Install Qt6 WebEngine (macOS)
-        uses: jurplel/install-qt-action@v4
-        with:
-          host: 'mac'
-          target: 'desktop'
-          arch: 'clang_64'
-          version: '6.11.3'
-          modules: 'qtwebengine qtpositioning qtwebchannel'
-          setup-python: 'false'
-          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@076e1659807d0b362a3ed684d54c2e9c775eb9c7'
+      - name: Install Qt6 WebEngine (macOS via aqtinstall)
+        run: |
+          set -euo pipefail
+          PY="$pythonLocation/bin/python3"
+          "$PY" --version
+          "$PY" -m pip install --upgrade pip aqtinstall
+
+          QT_ROOT="$RUNNER_TEMP/Qt"
+          ALL_VERS="$("$PY" -m aqt list-qt mac desktop)"
+          if echo "$ALL_VERS" | tr ' ' '\n' | grep -qx "6.11.3"; then
+            VER="6.11.3"
+          else
+            VER="$(echo "$ALL_VERS" | tr ' ' '\n' | grep -E '^6\.[0-9]+\.[0-9]+$' | tail -n 1)"
+          fi
+
+          echo "Installing Qt $VER (clang_64) into $QT_ROOT"
+          "$PY" -m aqt install-qt mac desktop "$VER" clang_64 -m qtwebengine qtpositioning qtwebchannel -O "$QT_ROOT"
+
+          QT_DIR="$(find "$QT_ROOT/$VER" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          echo "Qt6 installed at: $QT_DIR"
+          echo "Qt6_DIR=$QT_DIR/lib/cmake/Qt6" >> "$GITHUB_ENV"
+          echo "QT_ROOT_DIR=$QT_DIR" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$QT_DIR" >> "$GITHUB_ENV"
+          echo "$QT_DIR/bin" >> "$GITHUB_PATH"
 
       - name: Build Retro Browse Modern (.app & .zip)
         run: |
