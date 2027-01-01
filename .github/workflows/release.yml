@@ -150,15 +150,18 @@ jobs:
           macdeployqt out/macos/RetroBrowseModern.app -always-overwrite
       - name: Build Retro Browse Legacy (.app)
         run: |
-          brew install fltk dylibbundler
+          brew install fltk dylibbundler libpng jpeg-turbo
+          BREW_PREFIX="$(brew --prefix)"
           APP="out/macos/RetroBrowseLegacy.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           clang++ -std=c++11 -Os -Wall -Wextra legacy_main.cpp \
             -o "$APP/Contents/MacOS/retro-browse-legacy" \
+            -L"$BREW_PREFIX/lib" -L"$(brew --prefix libpng)/lib" -L"$(brew --prefix jpeg-turbo)/lib" \
             $(fltk-config --use-images --cxxflags --ldflags) -lcurl
 
           dylibbundler -od -b -x "$APP/Contents/MacOS/retro-browse-legacy" \
-            -d "$APP/Contents/Frameworks" -p "@executable_path/../Frameworks/"
+            -d "$APP/Contents/Frameworks" -p "@executable_path/../Frameworks/" \
+            -s "$BREW_PREFIX/lib"
 
           cat > "$APP/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
