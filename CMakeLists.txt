@@ -17,9 +17,9 @@ endif()
 if(APPLE)
     set_target_properties(retro-browse-modern PROPERTIES
         OUTPUT_NAME "RetroBrowseModern"
-        MACOSX_BUNDLE_BUNDLE_NAME "Retro Browse Modern"
+        MACOSX_BUNDLE_BUNDLE_NAME "Retro Browse"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.retrobrowse.modern"
-        MACOSX_BUNDLE_BUNDLE_VERSION "0.7.0"
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.7.0"
+        MACOSX_BUNDLE_BUNDLE_VERSION "0.8.0"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.8.0"
     )
 endif()
