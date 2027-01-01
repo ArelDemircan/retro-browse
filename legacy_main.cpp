@@ -18,6 +18,7 @@
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Browser.H>
 #include <FL/Fl_Button.H>
+#include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Choice.H>
 #include <FL/Fl_Group.H>
 #include <FL/Fl_Help_View.H>
@@ -36,9 +37,40 @@
 #include <string>
 #include <vector>
 
+static const char* kLegacyVersion = "0.7.0";
+static const char* kBrandTitle    = "Retro Browse";
+static const char* kBrandAuthor   = "Arel Demircan";
+static const char* kLatestApiUrl  = "https://api.github.com/repos/ArelDemircan/retro-browse/releases/latest";
+static const char* kReleasesUrl   = "https://github.com/ArelDemircan/retro-browse/releases/latest";
+
 static const std::size_t kMaxHistory = 40;
 static const std::size_t kKeepTail = 24;
 static const std::size_t kMaxDownloadBytes = 25 * 1024 * 1024;
+
+struct SearchEngineDef {
+    const char* id;
+    const char* label;
+    const char* home_url;
+    const char* search_prefix;
+};
+
+static const SearchEngineDef kEngines[] = {
+    {"ddg",      "DuckDuckGo Lite", "https://lite.duckduckgo.com/lite/", "https://lite.duckduckgo.com/lite/?q="},
+    {"google",   "Google",          "https://www.google.com",            "https://www.google.com/search?q="},
+    {"bing",     "Bing",            "https://www.bing.com",              "https://www.bing.com/search?q="},
+    {"brave",    "Brave Search",    "https://search.brave.com",          "https://search.brave.com/search?q="},
+    {"frogfind", "FrogFind",        "http://frogfind.com/",              "http://frogfind.com/?q="},
+    {"wiki_tr",  "Wikipedia (TR)",  "https://tr.wikipedia.org/wiki/Ana_Sayfa", "https://tr.wikipedia.org/w/index.php?search="},
+    {"wiki_en",  "Wikipedia (EN)",  "https://en.wikipedia.org/wiki/Main_Page", "https://en.wikipedia.org/w/index.php?search="}
+};
+static const std::size_t kEngineCount = sizeof(kEngines) / sizeof(kEngines[0]);
+
+static const SearchEngineDef& find_engine(const std::string& id) {
+    for (std::size_t i = 0; i < kEngineCount; ++i) {
+        if (id == kEngines[i].id) return kEngines[i];
+    }
+    return kEngines[0];
+}
 
 static std::string to_lower(const std::string& s) {
     std::string out(s);
@@ -130,18 +162,80 @@ static std::string find_ca_bundle(const char* argv0) {
     return "";
 }
 
+static bool is_known_engine_home(const std::string& url) {
+    std::string u = to_lower(trim(url));
+    while (!u.empty() && u[u.size() - 1] == '/') u.erase(u.size() - 1);
+    for (std::size_t i = 0; i < kEngineCount; ++i) {
+        std::string h = to_lower(kEngines[i].home_url);
+        while (!h.empty() && h[h.size() - 1] == '/') h.erase(h.size() - 1);
+        if (u == h) return true;
+    }
+    return false;
+}
+
+static void parse_semver(const std::string& raw, int out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    std::string v = trim(raw);
+    if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.erase(0, 1);
+    std::size_t dash = v.find('-');
+    if (dash != std::string::npos) v = v.substr(0, dash);
+    int idx = 0;
+    std::size_t start = 0;
+    while (idx < 3 && start <= v.size()) {
+        std::size_t dot = v.find('.', start);
+        std::string part = (dot == std::string::npos) ? v.substr(start) : v.substr(start, dot - start);
+        out[idx++] = std::atoi(part.c_str());
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+}
+static bool is_newer_version(const std::string& remote, const std::string& current) {
+    int r[3], c[3];
+    parse_semver(remote, r);
+    parse_semver(current, c);
+    for (int i = 0; i < 3; ++i) {
+        if (r[i] != c[i]) return r[i] > c[i];
+    }
+    return false;
+}
+static std::string extract_json_string(const std::string& json, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    std::size_t p = json.find(pat);
+    if (p == std::string::npos) return "";
+    p = json.find(':', p + pat.size());
+    if (p == std::string::npos) return "";
+    p = json.find('"', p + 1);
+    if (p == std::string::npos) return "";
+    ++p;
+    std::string out;
+    while (p < json.size() && json[p] != '"') {
+        if (json[p] == '\\' && p + 1 < json.size()) {
+            ++p;
+            out += json[p++];
+        } else {
+            out += json[p++];
+        }
+    }
+    return out;
+}
+
 struct LegacyConfig {
     std::string search_engine;
     std::string home_url;
     std::string download_dir;
     std::size_t max_fetch_kb;
     std::size_t max_js_kb;
+    bool cookies_enabled;
+
     LegacyConfig()
         : search_engine("ddg"), home_url("retro:home"),
           download_dir(get_home_dir() + "/Downloads"),
-          max_fetch_kb(512), max_js_kb(64) {}
+          max_fetch_kb(512), max_js_kb(64), cookies_enabled(true) {}
 
-    std::string path() const { return get_home_dir() + "/.config/retro-browse/legacy.conf"; }
+    std::string config_dir() const { return get_home_dir() + "/.config/retro-browse"; }
+    std::string path() const { return config_dir() + "/legacy.conf"; }
+    std::string cookie_path() const { return config_dir() + "/cookies.txt"; }
+
     void load() {
         std::ifstream f(path().c_str());
         std::string line;
@@ -155,17 +249,19 @@ struct LegacyConfig {
             else if (k == "download_dir" && !v.empty()) download_dir = v;
             else if (k == "max_fetch_kb") { int n = std::atoi(v.c_str()); if (n >= 64) max_fetch_kb = static_cast<std::size_t>(n); }
             else if (k == "max_js_kb") { int n = std::atoi(v.c_str()); if (n >= 8) max_js_kb = static_cast<std::size_t>(n); }
+            else if (k == "cookies_enabled") cookies_enabled = (v != "0" && to_lower(v) != "false");
         }
     }
     void save() const {
-        ensure_dir(get_home_dir() + "/.config/retro-browse");
+        ensure_dir(config_dir());
         std::ofstream f(path().c_str(), std::ios::out | std::ios::trunc);
         if (!f) return;
         f << "search_engine=" << search_engine << "\n"
           << "home_url=" << home_url << "\n"
           << "download_dir=" << download_dir << "\n"
           << "max_fetch_kb=" << max_fetch_kb << "\n"
-          << "max_js_kb=" << max_js_kb << "\n";
+          << "max_js_kb=" << max_js_kb << "\n"
+          << "cookies_enabled=" << (cookies_enabled ? "1" : "0") << "\n";
     }
 };
 
@@ -508,6 +604,13 @@ static std::size_t write_cb(void* contents, std::size_t size, std::size_t nmemb,
     }
     return total;
 }
+static std::size_t string_write_cb(void* ptr, std::size_t size, std::size_t nmemb, void* userp) {
+    std::size_t total = size * nmemb;
+    std::string* out = static_cast<std::string*>(userp);
+    if (out->size() + total > 131072) return 0;
+    out->append(static_cast<const char*>(ptr), total);
+    return total;
+}
 struct FileDlCtx {
     std::FILE* fp; std::size_t bytes; bool overflow;
     FileDlCtx(std::FILE* f) : fp(f), bytes(0), overflow(false) {}
@@ -528,7 +631,8 @@ struct TabPage : public Fl_Group {
     int history_index;
     std::string current_url;
     std::string status_text;
-    TabPage(int X, int Y, int W, int H) : Fl_Group(X, Y, W, H, "New Tab"), history_index(-1), status_text("Ready") {
+    TabPage(int X, int Y, int W, int H)
+        : Fl_Group(X, Y, W, H, kBrandTitle), history_index(-1), status_text("Ready") {
         view = new Fl_Help_View(X, Y, W, H);
         view->textsize(15);
         end();
@@ -539,6 +643,7 @@ struct TabPage : public Fl_Group {
 struct AppState {
     Fl_Window* win;
     Fl_Button* back_btn; Fl_Button* fwd_btn;
+    Fl_Button* upd_btn;
     Fl_Input* url_input;
     Fl_Tabs* tabs;
     Fl_Box* status;
@@ -553,16 +658,18 @@ struct AppState {
     Fl_Input* set_dldir;
     Fl_Input* set_maxhtml;
     Fl_Input* set_maxjs;
+    Fl_Check_Button* set_cookies;
 
     CURL* curl;
     LegacyConfig cfg;
     std::string ca_bundle, pending_url;
+    std::string update_tag, update_url;
 
     AppState()
-        : win(NULL), back_btn(NULL), fwd_btn(NULL), url_input(NULL), tabs(NULL), status(NULL),
+        : win(NULL), back_btn(NULL), fwd_btn(NULL), upd_btn(NULL), url_input(NULL), tabs(NULL), status(NULL),
           dl_win(NULL), dl_url_in(NULL), dl_list(NULL),
           set_win(NULL), set_se(NULL), set_home(NULL), set_dldir(NULL), set_maxhtml(NULL), set_maxjs(NULL),
-          curl(NULL) {}
+          set_cookies(NULL), curl(NULL), update_url(kReleasesUrl) {}
 };
 
 static AppState* g_app = NULL;
@@ -581,34 +688,47 @@ static void update_chrome(AppState* app) {
 }
 static std::string make_home_html(const AppState* app, std::vector<std::string>& out_links) {
     out_links.clear();
+    const SearchEngineDef& eng = find_engine(app->cfg.search_engine);
     std::ostringstream oss;
-    oss << "<html><head><title>Retro Browse Legacy</title></head><body>"
-        << "<h1>Retro Browse Legacy (Low RAM)</h1>"
-        << "<p>JavaScript disabled. Type a URL or search query above. Click + for a new tab.</p>"
+    oss << "<html><head><title>" << kBrandTitle << " - " << kBrandAuthor << "</title></head><body>"
+        << "<h1>" << kBrandTitle << "</h1>"
+        << "<p><b>" << kBrandAuthor << "</b> &mdash; Legacy Edition v" << kLegacyVersion << " (Low RAM)</p>";
+    if (!app->update_tag.empty()) {
+        oss << "<p><b>Yeni guncelleme mevcut (" << escape_html(app->update_tag) << "):</b> "
+            << "<a href=\"" << register_link(out_links, app->update_url) << "\">Indirme sayfasini ac</a></p>";
+    }
+    oss << "<p>Varsayilan Arama Motoru: <b>" << escape_html(eng.label) << "</b> "
+        << "(Yukaridaki adres cubuguna yazip Enter'a basin)</p>"
         << "<ul>"
-        << "<li><a href=\"" << register_link(out_links, "https://example.com") << "\">Example.com</a></li>"
+        << "<li><a href=\"" << register_link(out_links, eng.home_url) << "\">" << escape_html(eng.label) << " Ana Sayfa</a></li>"
+        << "<li><a href=\"" << register_link(out_links, "https://github.com/ArelDemircan/retro-browse") << "\">Retro Browse GitHub</a></li>"
         << "<li><a href=\"" << register_link(out_links, "https://tr.wikipedia.org/wiki/Ana_Sayfa") << "\">Vikipedi (Turkce)</a></li>"
-        << "<li><a href=\"" << register_link(out_links, "https://lite.duckduckgo.com/lite/") << "\">DuckDuckGo Lite</a></li>"
         << "<li><a href=\"" << register_link(out_links, "https://news.ycombinator.com") << "\">Hacker News</a></li>"
-        << "<li><a href=\"" << register_link(out_links, "https://example.com/bundle.js") << "\">JS Block Test (0 bytes)</a></li>"
-        << "</ul><hr><p><i>Search: " << escape_html(app->cfg.search_engine)
-        << " | HTML limit: " << app->cfg.max_fetch_kb << " KB | Inline JS cap: " << app->cfg.max_js_kb
-        << " KB | Downloads: " << escape_html(app->cfg.download_dir) << "</i></p></body></html>";
+        << "<li><a href=\"" << register_link(out_links, "https://example.com") << "\">Example.com</a></li>"
+        << "</ul><hr><p><i>Arama: " << escape_html(eng.label)
+        << " | Cerezler: " << (app->cfg.cookies_enabled ? "Acik" : "Kapali")
+        << " | HTML limit: " << app->cfg.max_fetch_kb << " KB | JS limit: " << app->cfg.max_js_kb
+        << " KB | Indirmeler: " << escape_html(app->cfg.download_dir) << "</i></p></body></html>";
     return oss.str();
 }
 static std::string resolve_user_input(AppState* app, const std::string& raw_in) {
     std::string s = trim(raw_in);
-    if (s.empty() || s == "retro:home") return app->cfg.home_url;
+    if (s.empty() || s == "retro:home" || s == "retro:newtab") return app->cfg.home_url;
     std::string low = to_lower(s);
     if (starts_with(low, "http://") || starts_with(low, "https://")) return s;
     if (s.find(' ') == std::string::npos && s.find('.') != std::string::npos) return "https://" + s;
     char* esc = curl_easy_escape(app->curl, s.c_str(), static_cast<int>(s.size()));
     std::string q = esc ? std::string(esc) : s;
     if (esc) curl_free(esc);
-    if (app->cfg.search_engine == "wiki_tr") return "https://tr.wikipedia.org/w/index.php?search=" + q;
-    if (app->cfg.search_engine == "wiki_en") return "https://en.wikipedia.org/w/index.php?search=" + q;
-    if (app->cfg.search_engine == "frogfind") return "http://frogfind.com/?q=" + q;
-    return "https://lite.duckduckgo.com/lite/?q=" + q;
+    const SearchEngineDef& eng = find_engine(app->cfg.search_engine);
+    return std::string(eng.search_prefix) + q;
+}
+static void apply_cookie_opts(AppState* app) {
+    if (!app->cfg.cookies_enabled) return;
+    ensure_dir(app->cfg.config_dir());
+    std::string cpath = app->cfg.cookie_path();
+    curl_easy_setopt(app->curl, CURLOPT_COOKIEFILE, cpath.c_str());
+    curl_easy_setopt(app->curl, CURLOPT_COOKIEJAR, cpath.c_str());
 }
 static void download_file(AppState* app, const std::string& url) {
     std::string blocked = check_blocked_url(url);
@@ -628,15 +748,17 @@ static void download_file(AppState* app, const std::string& url) {
 
     FileDlCtx dctx(fp);
     curl_easy_reset(app->curl);
+    apply_cookie_opts(app);
     curl_easy_setopt(app->curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(app->curl, CURLOPT_WRITEFUNCTION, file_write_cb);
     curl_easy_setopt(app->curl, CURLOPT_WRITEDATA, &dctx);
     curl_easy_setopt(app->curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(app->curl, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(app->curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowseLegacy/0.5");
+    curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowseLegacy/0.7");
     if (!app->ca_bundle.empty()) curl_easy_setopt(app->curl, CURLOPT_CAINFO, app->ca_bundle.c_str());
     CURLcode res = curl_easy_perform(app->curl);
+    if (app->cfg.cookies_enabled) curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "FLUSH");
     std::fclose(fp);
 
     if (dctx.overflow) {
@@ -651,16 +773,30 @@ static void download_file(AppState* app, const std::string& url) {
         app->dl_list->add(oss.str().c_str());
     }
 }
+
+static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_url, bool push_hist);
+
+static void refresh_home_tabs(AppState* app) {
+    for (int i = 0; i < app->tabs->children(); ++i) {
+        TabPage* t = dynamic_cast<TabPage*>(app->tabs->child(i));
+        if (t && t->current_url == "retro:home") {
+            std::string h = make_home_html(app, t->links);
+            t->view->value(h.c_str());
+        }
+    }
+    app->tabs->redraw();
+}
+
 static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_url, bool push_hist) {
     if (!tab) return;
-    std::string final_url = target_url.empty() ? "retro:home" : target_url;
+    std::string final_url = (target_url.empty() || target_url == "retro:newtab") ? "retro:home" : target_url;
     if (final_url == "retro:home") {
         std::string h = make_home_html(app, tab->links);
         tab->view->value(h.c_str());
         tab->view->topline(0);
-        tab->copy_label("Home");
+        tab->copy_label(kBrandTitle);
         tab->current_url = "retro:home";
-        tab->status_text = "Ready [Legacy - No JS]";
+        tab->status_text = std::string("Ready [") + kBrandTitle + " Legacy v" + kLegacyVersion + "]";
     } else {
         std::string blocked = check_blocked_url(final_url);
         if (!blocked.empty()) {
@@ -674,6 +810,7 @@ static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_u
             Fl::check();
             FetchContext ctx(app->cfg.max_fetch_kb * 1024, app->cfg.max_js_kb * 1024, 240000);
             curl_easy_reset(app->curl);
+            apply_cookie_opts(app);
             curl_easy_setopt(app->curl, CURLOPT_URL, final_url.c_str());
             curl_easy_setopt(app->curl, CURLOPT_HEADERFUNCTION, header_cb);
             curl_easy_setopt(app->curl, CURLOPT_HEADERDATA, &ctx);
@@ -684,9 +821,10 @@ static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_u
             curl_easy_setopt(app->curl, CURLOPT_TIMEOUT, 15L);
             curl_easy_setopt(app->curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(app->curl, CURLOPT_ACCEPT_ENCODING, "");
-            curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowseLegacy/0.5");
+            curl_easy_setopt(app->curl, CURLOPT_USERAGENT, "RetroBrowseLegacy/0.7");
             if (!app->ca_bundle.empty()) curl_easy_setopt(app->curl, CURLOPT_CAINFO, app->ca_bundle.c_str());
             CURLcode res = curl_easy_perform(app->curl);
+            if (app->cfg.cookies_enabled) curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "FLUSH");
             ctx.js_filter.finish();
 
             char* eff_cstr = NULL;
@@ -714,207 +852,357 @@ static void load_in_tab(AppState* app, TabPage* tab, const std::string& target_u
                 std::string cleaned = clean_html(ctx.js_filter.output(), eff, 240000, note, title, tab->links);
                 tab->view->value(cleaned.c_str());
                 tab->view->topline(0);
-                tab->copy_label((title.size() > 18 ? title.substr(0, 18) : title).c_str());
+                std::string short_t = title.size() > 22 ? title.substr(0, 22) : title;
+                tab->copy_label(short_t.c_str());
                 std::ostringstream st;
-                st << "Done (" << (ctx.total_bytes / 1024) << " KB";
-                if (ctx.js_filter.skipped_bytes() > 0) st << ", ~" << std::max<std::size_t>(1, ctx.js_filter.skipped_bytes() / 1024) << " KB JS skipped";
-                st << ")";
+                st << "Loaded " << (ctx.total_bytes / 1024) << " KB";
+                if (ctx.js_filter.skipped_bytes() > 0)
+                    st << " | Skipped JS: " << (ctx.js_filter.skipped_bytes() / 1024) << " KB";
                 tab->status_text = st.str();
             }
             tab->current_url = final_url;
         }
     }
+
     if (push_hist) {
-        if (tab->history_index + 1 < static_cast<int>(tab->history.size()))
+        if (tab->history_index + 1 < static_cast<int>(tab->history.size())) {
             tab->history.erase(tab->history.begin() + tab->history_index + 1, tab->history.end());
-        tab->history.push_back(final_url);
-        if (tab->history.size() > kMaxHistory) tab->history.erase(tab->history.begin());
+        }
+        if (tab->history.empty() || tab->history.back() != final_url) {
+            tab->history.push_back(final_url);
+            if (tab->history.size() > kMaxHistory) {
+                tab->history.erase(tab->history.begin());
+            }
+        }
         tab->history_index = static_cast<int>(tab->history.size()) - 1;
     }
+
     app->tabs->redraw();
     update_chrome(app);
 }
 
-static void deferred_load_cb(void* d) {
-    AppState* app = static_cast<AppState*>(d);
-    load_in_tab(app, current_tab(app), app->pending_url, true);
+static void pending_nav_cb(void* data) {
+    AppState* app = static_cast<AppState*>(data);
+    if (!app || app->pending_url.empty()) return;
+    std::string url = app->pending_url;
+    app->pending_url.clear();
+    load_in_tab(app, current_tab(app), url, true);
 }
-static const char* link_cb(Fl_Widget*, const char* uri) {
-    if (!uri || !*uri || !g_app) return NULL;
-    std::string t(uri);
-    std::size_t pos = t.find("retro_link_");
-    if (pos != std::string::npos) {
-        std::size_t idx = static_cast<std::size_t>(std::strtoull(t.c_str() + pos + 11, NULL, 10));
-        TabPage* tab = current_tab(g_app);
-        if (tab && idx < tab->links.size()) {
+
+static const char* link_cb(Fl_Widget* w, const char* uri) {
+    if (!g_app || !uri || !*uri) return NULL;
+    Fl_Help_View* hv = dynamic_cast<Fl_Help_View*>(w);
+    TabPage* tab = hv ? dynamic_cast<TabPage*>(hv->parent()) : current_tab(g_app);
+    if (!tab) return NULL;
+    std::string s(uri);
+    if (starts_with(s, "retro_link_")) {
+        std::size_t idx = static_cast<std::size_t>(std::strtoul(s.c_str() + 11, NULL, 10));
+        if (idx < tab->links.size()) {
             g_app->pending_url = tab->links[idx];
-            Fl::remove_timeout(deferred_load_cb, g_app);
-            Fl::add_timeout(0.0, deferred_load_cb, g_app);
+            Fl::add_timeout(0.01, pending_nav_cb, g_app);
         }
-        return NULL;
-    }
-    if (t == "retro:home" || starts_with(t, "http://") || starts_with(t, "https://")) {
-        g_app->pending_url = t;
-        Fl::remove_timeout(deferred_load_cb, g_app);
-        Fl::add_timeout(0.0, deferred_load_cb, g_app);
+    } else if (starts_with(to_lower(s), "http://") || starts_with(to_lower(s), "https://")) {
+        g_app->pending_url = s;
+        Fl::add_timeout(0.01, pending_nav_cb, g_app);
     }
     return NULL;
 }
-static TabPage* create_tab(AppState* app, const std::string& url) {
-    int tx = app->tabs->x(), ty = app->tabs->y() + 26, tw = app->tabs->w(), th = app->tabs->h() - 26;
+
+static TabPage* create_tab(AppState* app, const std::string& initial_url, bool select_tab) {
+    int rx = app->tabs->x();
+    int ry = app->tabs->y() + 26;
+    int rw = app->tabs->w();
+    int rh = app->tabs->h() - 26;
     app->tabs->begin();
-    TabPage* tp = new TabPage(tx, ty, tw, th);
-    tp->view->link(link_cb);
+    TabPage* tab = new TabPage(rx, ry, rw, rh);
+    tab->view->link(link_cb);
     app->tabs->end();
-    app->tabs->value(tp);
-    load_in_tab(app, tp, url, true);
-    return tp;
+    if (select_tab) app->tabs->value(tab);
+    load_in_tab(app, tab, initial_url, true);
+    return tab;
 }
-static void go_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
-    std::string raw = app->url_input->value() ? app->url_input->value() : "";
-    load_in_tab(app, current_tab(app), resolve_user_input(app, raw), true);
+
+static void check_updates(AppState* app, bool show_uptodate_status) {
+    CURL* c = curl_easy_init();
+    if (!c) return;
+    std::string body;
+    struct curl_slist* hdrs = NULL;
+    hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
+    curl_easy_setopt(c, CURLOPT_URL, kLatestApiUrl);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "RetroBrowseLegacy/0.7");
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, string_write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 2L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 4L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    if (!app->ca_bundle.empty()) curl_easy_setopt(c, CURLOPT_CAINFO, app->ca_bundle.c_str());
+
+    CURLcode res = curl_easy_perform(c);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+
+    if (res != CURLE_OK || body.empty()) {
+        if (show_uptodate_status) app->status->copy_label("Update check failed (offline).");
+        return;
+    }
+
+    std::string tag = extract_json_string(body, "tag_name");
+    std::string html_url = extract_json_string(body, "html_url");
+    if (!html_url.empty()) app->update_url = html_url;
+
+    if (!tag.empty() && is_newer_version(tag, kLegacyVersion)) {
+        app->update_tag = tag;
+        std::string lbl = "Update " + tag;
+        app->upd_btn->copy_label(lbl.c_str());
+        app->upd_btn->show();
+        std::string msg = "Yeni surum mevcut: " + tag + " (Mevcut: v" + kLegacyVersion + ")";
+        app->status->copy_label(msg.c_str());
+        refresh_home_tabs(app);
+    } else if (show_uptodate_status) {
+        std::string msg = std::string("Retro Browse guncel! (v") + kLegacyVersion + ")";
+        app->status->copy_label(msg.c_str());
+    }
 }
-static void back_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d); TabPage* t = current_tab(app);
-    if (t && t->history_index > 0) load_in_tab(app, t, t->history[static_cast<std::size_t>(--t->history_index)], false);
+
+static void startup_update_cb(void* data) {
+    AppState* app = static_cast<AppState*>(data);
+    if (app) check_updates(app, false);
 }
-static void fwd_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d); TabPage* t = current_tab(app);
-    if (t && t->history_index + 1 < static_cast<int>(t->history.size()))
-        load_in_tab(app, t, t->history[static_cast<std::size_t>(++t->history_index)], false);
+
+static void go_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    std::string target = resolve_user_input(app, app->url_input->value());
+    load_in_tab(app, current_tab(app), target, true);
 }
-static void home_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
+static void back_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    TabPage* t = current_tab(app);
+    if (t && t->history_index > 0) {
+        t->history_index--;
+        load_in_tab(app, t, t->history[static_cast<std::size_t>(t->history_index)], false);
+    }
+}
+static void fwd_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    TabPage* t = current_tab(app);
+    if (t && t->history_index + 1 < static_cast<int>(t->history.size())) {
+        t->history_index++;
+        load_in_tab(app, t, t->history[static_cast<std::size_t>(t->history_index)], false);
+    }
+}
+static void home_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
     load_in_tab(app, current_tab(app), app->cfg.home_url, true);
 }
-static void new_tab_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
-    create_tab(app, app->cfg.home_url);
+static void new_tab_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    create_tab(app, app->cfg.home_url, true);
 }
-static void close_tab_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
+static void close_tab_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
     TabPage* t = current_tab(app);
     if (!t) return;
-    if (app->tabs->children() <= 1) { load_in_tab(app, t, "retro:home", true); return; }
+    if (app->tabs->children() <= 1) {
+        load_in_tab(app, t, app->cfg.home_url, true);
+        return;
+    }
     app->tabs->remove(t);
-    Fl::delete_widget(t);
-    app->tabs->value(app->tabs->child(0));
+    delete t;
+    if (app->tabs->children() > 0) {
+        app->tabs->value(app->tabs->child(app->tabs->children() - 1));
+    }
     app->tabs->redraw();
     update_chrome(app);
 }
-static void tab_cb(Fl_Widget*, void* d) { update_chrome(static_cast<AppState*>(d)); }
-static void open_dl_cb(Fl_Widget*, void* d) { static_cast<AppState*>(d)->dl_win->show(); }
-static void start_dl_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
-    std::string u = trim(app->dl_url_in->value() ? app->dl_url_in->value() : "");
+static void tabs_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    update_chrome(static_cast<AppState*>(data));
+}
+static void upd_btn_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    create_tab(app, app->update_url, true);
+}
+static void dl_open_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    static_cast<AppState*>(data)->dl_win->show();
+}
+static void dl_start_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    std::string u = trim(app->dl_url_in->value());
     if (!u.empty()) download_file(app, u);
 }
-static void clear_dl_cb(Fl_Widget*, void* d) { static_cast<AppState*>(d)->dl_list->clear(); }
-static void open_set_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
-    int idx = 0;
-    if (app->cfg.search_engine == "wiki_tr") idx = 1;
-    else if (app->cfg.search_engine == "wiki_en") idx = 2;
-    else if (app->cfg.search_engine == "frogfind") idx = 3;
-    app->set_se->value(idx);
+static void set_se_changed_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    int idx = app->set_se->value();
+    if (idx < 0 || static_cast<std::size_t>(idx) >= kEngineCount) return;
+    std::string curHome = trim(app->set_home->value());
+    if (is_known_engine_home(curHome)) {
+        app->set_home->value(kEngines[idx].home_url);
+    }
+}
+static void clear_cookies_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    std::remove(app->cfg.cookie_path().c_str());
+    curl_easy_setopt(app->curl, CURLOPT_COOKIELIST, "ALL");
+    app->status->copy_label("Tum cerezler temizlendi.");
+}
+static void check_upd_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    check_updates(static_cast<AppState*>(data), true);
+}
+static void set_open_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    int se_idx = 0;
+    for (std::size_t i = 0; i < kEngineCount; ++i) {
+        if (app->cfg.search_engine == kEngines[i].id) { se_idx = static_cast<int>(i); break; }
+    }
+    app->set_se->value(se_idx);
     app->set_home->value(app->cfg.home_url.c_str());
     app->set_dldir->value(app->cfg.download_dir.c_str());
-    app->set_maxhtml->value(std::to_string(app->cfg.max_fetch_kb).c_str());
-    app->set_maxjs->value(std::to_string(app->cfg.max_js_kb).c_str());
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%lu", static_cast<unsigned long>(app->cfg.max_fetch_kb));
+    app->set_maxhtml->value(buf);
+    std::snprintf(buf, sizeof(buf), "%lu", static_cast<unsigned long>(app->cfg.max_js_kb));
+    app->set_maxjs->value(buf);
+    app->set_cookies->value(app->cfg.cookies_enabled ? 1 : 0);
     app->set_win->show();
 }
-static void save_set_cb(Fl_Widget*, void* d) {
-    AppState* app = static_cast<AppState*>(d);
-    const char* keys[] = { "ddg", "wiki_tr", "wiki_en", "frogfind" };
-    int v = app->set_se->value();
-    app->cfg.search_engine = (v >= 0 && v < 4) ? keys[v] : "ddg";
-    std::string h = trim(app->set_home->value() ? app->set_home->value() : "");
+static void set_save_cb(Fl_Widget* w, void* data) {
+    (void)w;
+    AppState* app = static_cast<AppState*>(data);
+    int idx = app->set_se->value();
+    if (idx >= 0 && static_cast<std::size_t>(idx) < kEngineCount) {
+        app->cfg.search_engine = kEngines[idx].id;
+    }
+    std::string h = trim(app->set_home->value());
     app->cfg.home_url = h.empty() ? "retro:home" : h;
-    std::string dl = trim(app->set_dldir->value() ? app->set_dldir->value() : "");
-    if (!dl.empty()) app->cfg.download_dir = dl;
-    int mh = std::atoi(app->set_maxhtml->value()); if (mh >= 64) app->cfg.max_fetch_kb = static_cast<std::size_t>(mh);
-    int mj = std::atoi(app->set_maxjs->value()); if (mj >= 8) app->cfg.max_js_kb = static_cast<std::size_t>(mj);
+    std::string d = trim(app->set_dldir->value());
+    if (!d.empty()) app->cfg.download_dir = d;
+    int mh = std::atoi(app->set_maxhtml->value());
+    if (mh >= 64) app->cfg.max_fetch_kb = static_cast<std::size_t>(mh);
+    int mj = std::atoi(app->set_maxjs->value());
+    if (mj >= 8) app->cfg.max_js_kb = static_cast<std::size_t>(mj);
+    app->cfg.cookies_enabled = (app->set_cookies->value() != 0);
     app->cfg.save();
-    app->set_win->hide();
+
+    refresh_home_tabs(app);
     app->status->copy_label("Settings saved.");
+    app->set_win->hide();
 }
 
 int main(int argc, char** argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    AppState app; g_app = &app;
+
+    AppState app;
+    g_app = &app;
+    app.curl = curl_easy_init();
     app.cfg.load();
     app.ca_bundle = find_ca_bundle(argc > 0 ? argv[0] : "");
-    std::string initial_url = app.cfg.home_url;
+
+    std::string initial_url;
     for (int i = 1; i < argc; ++i) {
         std::string a(argv[i]);
-        if (a == "--profile" && i + 1 < argc) { ++i; }
-        else if (a == "--max-fetch-kb" && i + 1 < argc) { int v = std::atoi(argv[++i]); if (v >= 64) app.cfg.max_fetch_kb = static_cast<std::size_t>(v); }
-        else if (a == "--max-js-kb" && i + 1 < argc) { int v = std::atoi(argv[++i]); if (v >= 8) app.cfg.max_js_kb = static_cast<std::size_t>(v); }
-        else if (!a.empty() && a[0] != '-') initial_url = a;
+        if (a == "--max-fetch-kb" && i + 1 < argc) {
+            int n = std::atoi(argv[++i]); if (n >= 64) app.cfg.max_fetch_kb = static_cast<std::size_t>(n);
+        } else if (a == "--max-js-kb" && i + 1 < argc) {
+            int n = std::atoi(argv[++i]); if (n >= 8) app.cfg.max_js_kb = static_cast<std::size_t>(n);
+        } else if (a == "--profile" && i + 1 < argc) {
+            ++i;
+        } else if (!starts_with(a, "-")) {
+            initial_url = a;
+        }
     }
-    app.curl = curl_easy_init();
-    if (!app.curl) { curl_global_cleanup(); return 1; }
 
-    Fl_Window win(980, 650, "Retro Browse Legacy");
-    Fl_Group tb(0, 0, 980, 40);
-    Fl_Button back_btn(6, 6, 30, 28, "<");
-    Fl_Button fwd_btn(40, 6, 30, 28, ">");
-    Fl_Button home_btn(74, 6, 48, 28, "Home");
-    Fl_Button new_btn(126, 6, 28, 28, "+");
-    Fl_Button cls_btn(158, 6, 28, 28, "x");
-    Fl_Input url_in(192, 6, 560, 28);
-    Fl_Button go_btn(758, 6, 42, 28, "Go");
-    Fl_Button dl_btn(804, 6, 86, 28, "Downloads");
-    Fl_Button set_btn(894, 6, 78, 28, "Settings");
-    tb.end(); tb.resizable(&url_in);
+    std::string title = std::string(kBrandTitle) + " Legacy v" + kLegacyVersion + " - " + kBrandAuthor;
+    app.win = new Fl_Window(960, 640, title.c_str());
 
-    Fl_Tabs tabs(0, 40, 980, 584);
-    tabs.end();
-    Fl_Box status(0, 624, 980, 26, "Ready [Legacy]");
-    status.box(FL_FLAT_BOX); status.align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-    win.end(); win.resizable(&tabs);
+    Fl_Group* top = new Fl_Group(0, 0, 960, 36);
+    app.back_btn = new Fl_Button(6, 5, 28, 26, "<");
+    app.fwd_btn  = new Fl_Button(36, 5, 28, 26, ">");
+    Fl_Button* home_b = new Fl_Button(66, 5, 50, 26, "Home");
+    Fl_Button* plus_b = new Fl_Button(118, 5, 26, 26, "+");
+    Fl_Button* x_b    = new Fl_Button(146, 5, 26, 26, "x");
+    app.url_input = new Fl_Input(176, 5, 444, 26);
+    app.url_input->when(FL_WHEN_ENTER_KEY);
+    Fl_Button* go_b  = new Fl_Button(624, 5, 42, 26, "Go");
+    Fl_Button* dl_b  = new Fl_Button(670, 5, 76, 26, "Downloads");
+    Fl_Button* set_b = new Fl_Button(750, 5, 68, 26, "Settings");
+    app.upd_btn = new Fl_Button(822, 5, 132, 26, "Update!");
+    app.upd_btn->color(fl_rgb_color(56, 189, 248));
+    app.upd_btn->hide();
+    top->end();
+    top->resizable(app.url_input);
 
-    // English Downloads Window
-    Fl_Window dl_win(520, 300, "Downloads");
-    Fl_Input dl_url_in(70, 10, 340, 28, "URL:");
-    Fl_Button dl_go(416, 10, 94, 28, "Download");
-    Fl_Browser dl_list(10, 46, 500, 206);
-    Fl_Button dl_clr(416, 260, 94, 28, "Clear");
-    dl_win.end();
-    dl_go.callback(start_dl_cb, &app);
-    dl_clr.callback(clear_dl_cb, &app);
+    app.tabs = new Fl_Tabs(0, 38, 960, 578);
+    app.tabs->callback(tabs_cb, &app);
+    app.tabs->end();
+
+    app.status = new Fl_Box(0, 616, 960, 24, "Ready");
+    app.status->box(FL_DOWN_BOX);
+    app.status->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+
+    app.win->end();
+    app.win->resizable(app.tabs);
+
+    // Downloads Window
+    app.dl_win = new Fl_Window(520, 300, "Downloads - Retro Browse Legacy");
+    app.dl_url_in = new Fl_Input(10, 10, 410, 26);
+    Fl_Button* dl_go = new Fl_Button(426, 10, 84, 26, "Download");
+    app.dl_list = new Fl_Browser(10, 44, 500, 246);
+    app.dl_win->end();
+    app.dl_win->resizable(app.dl_list);
+    dl_go->callback(dl_start_cb, &app);
 
     // Settings Window
-    Fl_Window set_win(440, 240, "Settings - Retro Browse Legacy");
-    Fl_Choice set_se(140, 14, 280, 28, "Search Engine:");
-    set_se.add("DuckDuckGo Lite|Wikipedia (TR)|Wikipedia (EN)|FrogFind");
-    Fl_Input set_home(140, 50, 280, 28, "Home Page:");
-    Fl_Input set_dldir(140, 86, 280, 28, "Download Dir:");
-    Fl_Input set_maxhtml(140, 122, 110, 28, "Max HTML (KB):");
-    Fl_Input set_maxjs(140, 158, 110, 28, "Max JS (KB):");
-    Fl_Button set_save(330, 198, 90, 28, "Save");
-    set_win.end();
-    set_save.callback(save_set_cb, &app);
+    app.set_win = new Fl_Window(480, 300, "Settings - Retro Browse Legacy");
+    app.set_se = new Fl_Choice(150, 16, 310, 26, "Search Engine:");
+    for (std::size_t i = 0; i < kEngineCount; ++i) app.set_se->add(kEngines[i].label);
+    app.set_se->callback(set_se_changed_cb, &app);
+    app.set_home    = new Fl_Input(150, 50, 310, 26, "Home / New Tab:");
+    app.set_dldir   = new Fl_Input(150, 84, 310, 26, "Download Dir:");
+    app.set_maxhtml = new Fl_Input(150, 118, 120, 26, "Max HTML (KB):");
+    app.set_maxjs   = new Fl_Input(150, 152, 120, 26, "Max JS (KB):");
+    app.set_cookies = new Fl_Check_Button(150, 186, 260, 24, "Enable Persistent Cookies");
+    Fl_Button* clr_ck_b = new Fl_Button(150, 218, 140, 26, "Clear Cookies");
+    Fl_Button* chk_up_b = new Fl_Button(298, 218, 162, 26, "Check Updates");
+    Fl_Button* save_b   = new Fl_Button(360, 258, 100, 28, "Save");
+    app.set_win->end();
+    clr_ck_b->callback(clear_cookies_cb, &app);
+    chk_up_b->callback(check_upd_cb, &app);
+    save_b->callback(set_save_cb, &app);
 
-    app.win = &win; app.back_btn = &back_btn; app.fwd_btn = &fwd_btn;
-    app.url_input = &url_in; app.tabs = &tabs; app.status = &status;
-    app.dl_win = &dl_win; app.dl_url_in = &dl_url_in; app.dl_list = &dl_list;
-    app.set_win = &set_win; app.set_se = &set_se; app.set_home = &set_home;
-    app.set_dldir = &set_dldir; app.set_maxhtml = &set_maxhtml; app.set_maxjs = &set_maxjs;
+    app.back_btn->callback(back_cb, &app);
+    app.fwd_btn->callback(fwd_cb, &app);
+    home_b->callback(home_cb, &app);
+    plus_b->callback(new_tab_cb, &app);
+    x_b->callback(close_tab_cb, &app);
+    app.url_input->callback(go_cb, &app);
+    go_b->callback(go_cb, &app);
+    dl_b->callback(dl_open_cb, &app);
+    set_b->callback(set_open_cb, &app);
+    app.upd_btn->callback(upd_btn_cb, &app);
 
-    back_btn.callback(back_cb, &app); fwd_btn.callback(fwd_cb, &app);
-    home_btn.callback(home_cb, &app); new_btn.callback(new_tab_cb, &app);
-    cls_btn.callback(close_tab_cb, &app); go_btn.callback(go_cb, &app);
-    dl_btn.callback(open_dl_cb, &app); set_btn.callback(open_set_cb, &app);
-    tabs.callback(tab_cb, &app);
-    url_in.when(FL_WHEN_ENTER_KEY | FL_WHEN_NOT_CHANGED);
-    url_in.callback(go_cb, &app);
+    std::string start = initial_url.empty() ? app.cfg.home_url : resolve_user_input(&app, initial_url);
+    create_tab(&app, start, true);
 
-    win.show();
-    create_tab(&app, resolve_user_input(&app, initial_url));
+    app.win->show(argc, argv);
+    Fl::add_timeout(0.8, startup_update_cb, &app);
+
     int rc = Fl::run();
-    curl_easy_cleanup(app.curl);
+    if (app.curl) curl_easy_cleanup(app.curl);
     curl_global_cleanup();
     return rc;
 }
