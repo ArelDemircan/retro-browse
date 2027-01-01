@@ -21,29 +21,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y g++ cmake pkg-config libfltk1.3-dev libcurl4-openssl-dev qt6-base-dev qt6-webengine-dev
 
-      - name: Build Modern, Legacy and Installer
+      - name: Build Modern, Legacy and Online Installer (Linux)
         run: |
-          mkdir -p out/RetroBrowse-Linux-x86_64/editions/modern out/RetroBrowse-Linux-x86_64/editions/legacy
+          mkdir -p out/linux-modern out/linux-legacy
+
+          # 1) Modern surum
           cmake -B build-modern -DCMAKE_BUILD_TYPE=Release
           cmake --build build-modern -j
-          cp build-modern/retro-browse-modern out/RetroBrowse-Linux-x86_64/editions/modern/
+          cp build-modern/retro-browse-modern out/linux-modern/
+          cp /etc/ssl/certs/ca-certificates.crt out/linux-modern/cacert.pem
+          tar -C out/linux-modern -czf RetroBrowse-Modern-linux-x86_64.tar.gz .
 
+          # 2) Legacy surum
           g++ -std=c++11 -Os -Wall -Wextra legacy_main.cpp \
-            -o out/RetroBrowse-Linux-x86_64/editions/legacy/retro-browse-legacy \
+            -o out/linux-legacy/retro-browse-legacy \
             $(fltk-config --use-images --cxxflags --ldflags) $(pkg-config --cflags --libs libcurl)
-          strip out/RetroBrowse-Linux-x86_64/editions/legacy/retro-browse-legacy
+          strip out/linux-legacy/retro-browse-legacy
+          cp /etc/ssl/certs/ca-certificates.crt out/linux-legacy/cacert.pem
+          tar -C out/linux-legacy -czf RetroBrowse-Legacy-linux-x86_64.tar.gz .
 
-          g++ -std=c++11 -O2 -Wall -Wextra installer.cpp \
-            -o out/RetroBrowse-Linux-x86_64/RetroBrowse-Installer \
-            $(fltk-config --cxxflags --ldflags)
-
-          cp /etc/ssl/certs/ca-certificates.crt out/RetroBrowse-Linux-x86_64/cacert.pem
-          tar -C out -czf RetroBrowse-Linux-x86_64.tar.gz RetroBrowse-Linux-x86_64
+          # 3) Hafif cevrimici yukleyici (sifir harici kutuphane bagimliligi)
+          g++ -std=c++17 -O2 -Wall -Wextra -static-libgcc -static-libstdc++ installer.cpp \
+            -o RetroBrowse-Installer-linux-x86_64
+          strip RetroBrowse-Installer-linux-x86_64
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RetroBrowse-Linux-x86_64
-          path: RetroBrowse-Linux-x86_64.tar.gz
+          name: release-linux
+          path: |
+            RetroBrowse-Installer-linux-x86_64
+            RetroBrowse-Modern-linux-x86_64.tar.gz
+            RetroBrowse-Legacy-linux-x86_64.tar.gz
 
   build-windows:
     runs-on: windows-latest
@@ -58,14 +66,21 @@ jobs:
           arch: 'win64_msvc2022_64'
           modules: 'qtwebengine qtpositioning qtwebchannel'
 
-      - name: Build Retro Browse Modern (MSVC + Qt6)
+      - name: Build Retro Browse Modern & Online Installer (MSVC)
         shell: pwsh
         run: |
+          # 1) Modern surum (Qt6 WebEngine)
           cmake -B build-modern -A x64
           cmake --build build-modern --config Release
-          New-Item -ItemType Directory -Force -Path out\RetroBrowse-Windows-x64\editions\modern | Out-Null
-          Copy-Item build-modern\Release\retro-browse-modern.exe out\RetroBrowse-Windows-x64\editions\modern\
-          windeployqt.exe --release --compiler-runtime out\RetroBrowse-Windows-x64\editions\modern\retro-browse-modern.exe
+          New-Item -ItemType Directory -Force -Path out\modern | Out-Null
+          Copy-Item build-modern\Release\retro-browse-modern.exe out\modern\
+          windeployqt.exe --release --compiler-runtime out\modern\retro-browse-modern.exe
+          Compress-Archive -Path out\modern\* -DestinationPath RetroBrowse-Modern-win64.zip -Force
+
+          # 2) Hafif cevrimici yukleyici (statik CRT /MT, sifir DLL)
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vsPath\Common7\Tools\VsDevCmd.bat`" -arch=amd64 && cl /nologo /EHsc /O2 /MT /std:c++17 /utf-8 installer_win.cpp /Fe:RetroBrowse-Installer.exe /link /SUBSYSTEM:WINDOWS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup MSYS2 UCRT64 (FLTK + libcurl)
         uses: msys2/setup-msys2@v2
@@ -78,34 +93,28 @@ jobs:
             mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-pkgconf
 
-      - name: Build Legacy & Installer (MSYS2)
+      - name: Build Retro Browse Legacy (MSYS2)
         shell: msys2 {0}
         run: |
           set -eu
-          OUT="out/RetroBrowse-Windows-x64"
-          mkdir -p "$OUT/editions/legacy"
-
-          g++ -std=c++11 -O2 -mwindows -Wall -Wextra installer_win.cpp \
-            -o "$OUT/RetroBrowse-Installer.exe" \
-            $(fltk-config --cxxflags --ldflags) -lshell32
-
+          mkdir -p out/legacy
           g++ -std=c++11 -Os -mwindows -Wall -Wextra legacy_main.cpp \
-            -o "$OUT/editions/legacy/retro-browse-legacy.exe" \
+            -o out/legacy/retro-browse-legacy.exe \
             $(fltk-config --use-images --cxxflags --ldflags) $(pkg-config --cflags --libs libcurl)
+          ldd out/legacy/retro-browse-legacy.exe | awk '/\/ucrt64\/bin\// {print $3}' | xargs -r -I{} cp -u "{}" out/legacy/
+          cp /ucrt64/etc/ssl/certs/ca-bundle.crt out/legacy/cacert.pem
 
-          ldd "$OUT/RetroBrowse-Installer.exe" | awk '/\/ucrt64\/bin\// {print $3}' | xargs -r -I{} cp -u "{}" "$OUT/"
-          ldd "$OUT/editions/legacy/retro-browse-legacy.exe" | awk '/\/ucrt64\/bin\// {print $3}' | xargs -r -I{} cp -u "{}" "$OUT/editions/legacy/"
-          cp /ucrt64/etc/ssl/certs/ca-bundle.crt "$OUT/cacert.pem"
-          cp /ucrt64/etc/ssl/certs/ca-bundle.crt "$OUT/editions/legacy/cacert.pem"
-
-      - name: Zip Windows Package
+      - name: Zip Windows Legacy Package
         shell: pwsh
-        run: Compress-Archive -Path out\RetroBrowse-Windows-x64 -DestinationPath RetroBrowse-Windows-x64.zip -Force
+        run: Compress-Archive -Path out\legacy\* -DestinationPath RetroBrowse-Legacy-win64.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RetroBrowse-Windows-x64
-          path: RetroBrowse-Windows-x64.zip
+          name: release-windows
+          path: |
+            RetroBrowse-Installer.exe
+            RetroBrowse-Modern-win64.zip
+            RetroBrowse-Legacy-win64.zip
 
   build-macos:
     runs-on: macos-latest
@@ -122,7 +131,7 @@ jobs:
           version: '6.8.*'
           modules: 'qtwebengine qtpositioning qtwebchannel'
 
-      - name: Build Retro Browse Modern (.app)
+      - name: Build Retro Browse Modern (.app & .zip)
         run: |
           mkdir -p out/macos /tmp/agl-stub/AGL.framework
           clang -dynamiclib -x c /dev/null -o /tmp/agl-stub/AGL.framework/AGL -install_name /System/Library/Frameworks/AGL.framework/Versions/A/AGL
@@ -148,10 +157,15 @@ jobs:
           cmake --build build-modern -j
           cp -R build-modern/RetroBrowseModern.app out/macos/
           macdeployqt out/macos/RetroBrowseModern.app -always-overwrite
-      - name: Build Retro Browse Legacy (.app)
+          ditto -c -k --sequesterRsrc --keepParent out/macos/RetroBrowseModern.app RetroBrowse-Modern-macos.zip
+
+      - name: Build Retro Browse Legacy (.app & .zip)
         run: |
           brew install fltk dylibbundler libpng jpeg-turbo
           BREW_PREFIX="$(brew --prefix)"
+          APP_VER="${GITHUB_REF_NAME#v}"
+          [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+ ]] || APP_VER="0.6.0"
+
           APP="out/macos/RetroBrowseLegacy.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           clang++ -std=c++11 -Os -Wall -Wextra legacy_main.cpp \
@@ -163,27 +177,55 @@ jobs:
             -d "$APP/Contents/Frameworks" -p "@executable_path/../Frameworks/" \
             -s "$BREW_PREFIX/lib"
 
-          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>CFBundleName</key><string>Retro Browse Legacy</string>
             <key>CFBundleExecutable</key><string>retro-browse-legacy</string>
             <key>CFBundleIdentifier</key><string>com.retrobrowse.legacy</string>
-            <key>CFBundleVersion</key><string>0.5.0</string>
+            <key>CFBundleVersion</key><string>${APP_VER}</string>
+            <key>CFBundleShortVersionString</key><string>${APP_VER}</string>
             <key>CFBundlePackageType</key><string>APPL</string>
           </dict></plist>
           PLIST
 
-      - name: Create macOS DMG
+          ditto -c -k --sequesterRsrc --keepParent "$APP" RetroBrowse-Legacy-macos.zip
+
+      - name: Build macOS Online Installer (.dmg)
         run: |
-          ln -s /Applications out/macos/Applications
-          hdiutil create -volname "Retro Browse" -srcfolder out/macos -ov -format UDZO RetroBrowse-macOS.dmg
+          APP_VER="${GITHUB_REF_NAME#v}"
+          [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+ ]] || APP_VER="0.6.0"
+
+          INST_APP="out/macos-installer/RetroBrowseInstaller.app"
+          mkdir -p "$INST_APP/Contents/MacOS" "$INST_APP/Contents/Resources"
+          swiftc -O installer_macos.swift -framework Cocoa \
+            -o "$INST_APP/Contents/MacOS/RetroBrowseInstaller"
+
+          cat > "$INST_APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Retro Browse Installer</string>
+            <key>CFBundleDisplayName</key><string>Retro Browse Installer</string>
+            <key>CFBundleExecutable</key><string>RetroBrowseInstaller</string>
+            <key>CFBundleIdentifier</key><string>com.retrobrowse.installer</string>
+            <key>CFBundleVersion</key><string>${APP_VER}</string>
+            <key>CFBundleShortVersionString</key><string>${APP_VER}</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+
+          hdiutil create -volname "Retro Browse Installer" -srcfolder out/macos-installer -ov -format UDZO RetroBrowse-Installer-macOS.dmg
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RetroBrowse-macOS
-          path: RetroBrowse-macOS.dmg
+          name: release-macos
+          path: |
+            RetroBrowse-Installer-macOS.dmg
+            RetroBrowse-Modern-macos.zip
+            RetroBrowse-Legacy-macos.zip
 
   release:
     needs: [build-linux, build-windows, build-macos]
@@ -198,4 +240,5 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: release-files/*
